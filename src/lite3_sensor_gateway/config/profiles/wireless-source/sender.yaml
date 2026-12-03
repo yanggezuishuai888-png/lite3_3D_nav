@@ -1,0 +1,48 @@
+# Dedicated robot WLAN profile. Sensor availability depends on the dog source
+# timeline, not on a cross-host Wi-Fi clock estimate.
+lite3_gateway_sender:
+  ros__parameters:
+    bind_ip: "192.168.50.2"
+    pc_ip: "192.168.50.1"
+    telemetry_port: 45001
+    image_port: 45003
+    enable_depth: false
+    enable_color: true
+    enable_aligned_depth: true
+    compress_depth: true
+    # Quality 80 materially reduces RGB datagrams while preserving enough
+    # texture for visual odometry; validate perception accuracy separately.
+    color_jpeg_quality: 80
+    # Protocol v3 adds one XOR parity datagram per ten image data datagrams.
+    # The receiver remains backward-compatible with protocol v2.
+    image_fec_enabled: true
+    # Correlates encoded frames and UDP fragmentation with the PC trace by
+    # type/sequence/source timestamp. The file is recreated on each start.
+    image_trace_file: "/tmp/lite3-sender-frame-trace.csv"
+    camera_max_age_ms: 250
+    image_qos_depth: 1
+    motion_qos_depth: 200
+    imu_fifo_depth: 512
+    odom_fifo_depth: 128
+    # The validated 2.4 GHz link sustained 40 Mbit/s dog->PC. Keep the image
+    # shaper at that measured envelope until a representative RGB-D test passes.
+    image_max_mbps: 40.0
+    depth_max_hz: 15.0
+    color_max_hz: 15.0
+    depth_scale_m: 0.001
+    clock_holdover_seconds: 5.0
+    require_peer_clock_for_publish: false
+    motion_clock_domain: 1
+    camera_clock_domain: 2
+    imu_topic: /imu/data
+    odom_topic: /leg_odom2
+    ultrasound_topic: /us_publisher/ultrasound_distance
+    handle_topic: /handle_state
+    camera_tf_topic: /tf_static
+    status_prefix: /sensor_status
+    depth_topic: /camera/depth/image_rect_raw
+    camera_info_topic: /camera/depth/camera_info
+    color_topic: /camera/color/image_raw
+    color_info_topic: /camera/color/camera_info
+    aligned_depth_topic: /camera/aligned_depth_to_color/image_raw
+    aligned_depth_info_topic: /camera/aligned_depth_to_color/camera_info

@@ -1,0 +1,23 @@
+# Dedicated robot WLAN profile. Preserve the dog measurement timeline; the
+# four-timestamp PC/dog mapping remains diagnostic and is not a publish gate.
+lite3_gateway_receiver:
+  ros__parameters:
+    bind_ip: "192.168.50.1"
+    sender_ip: "192.168.50.2"
+    telemetry_port: 45001
+    image_port: 45003
+    output_prefix: /lite3
+    timestamp_policy: source
+    camera_timestamp_policy: source
+    motion_qos_depth: 200
+    receive_imu_fifo_depth: 512
+    receive_odom_fifo_depth: 128
+    image_qos_depth: 10
+    rgbd_image_qos_depth: 1
+    image_qos_reliable: false
+    stale_timeout: 2.5
+    clock_holdover_seconds: 5.0
+    require_peer_clock_for_publish: false
+    # Records complete and expired reassembly, missing fragment indices, and
+    # first-to-last fragment time for correlation with the dog trace.
+    image_trace_file: "/tmp/lite3-receiver-frame-trace.csv"

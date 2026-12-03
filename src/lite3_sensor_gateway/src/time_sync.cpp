@@ -18,6 +18,8 @@ Bytes encode_clock_status(const ClockStatusData &s) {
   w.u64(s.probes_rejected);
   w.u64(s.probe_responses_ignored);
   w.u64(s.good_samples);
+  w.u8(s.source_qualified);
+  w.u8(s.peer_qualified);
   return w.data;
 }
 ClockStatusData decode_clock_status(const Bytes &bytes) {
@@ -39,13 +41,30 @@ ClockStatusData decode_clock_status(const Bytes &bytes) {
   // Accept the original ClockStatus payload during a rolling receiver-first
   // deployment. A new sender appends probe observability counters.
   if (r.remaining()) {
-    if (r.remaining() != 5 * sizeof(uint64_t))
+    if (r.remaining() != 5 * sizeof(uint64_t) &&
+        r.remaining() != 5 * sizeof(uint64_t) + 2)
       throw std::runtime_error("invalid extended clock status");
     s.probes_sent = r.u64();
     s.probes_received = r.u64();
     s.probes_rejected = r.u64();
     s.probe_responses_ignored = r.u64();
     s.good_samples = r.u64();
+    if (r.remaining()) {
+      auto source = r.u8();
+      auto peer = r.u8();
+      if (source > 1 || peer > 1)
+        throw std::runtime_error("invalid clock qualification flags");
+      s.source_qualified = source;
+      s.peer_qualified = peer;
+    } else {
+      // Compatibility with the first extended ClockStatus payload.
+      s.source_qualified = s.qualified;
+      s.peer_qualified = s.qualified;
+    }
+  } else {
+    // Compatibility with the original payload, which exposed one combined flag.
+    s.source_qualified = s.qualified;
+    s.peer_qualified = s.qualified;
   }
   r.finish();
   return s;

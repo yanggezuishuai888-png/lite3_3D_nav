@@ -4,3 +4,4 @@ lite3_command_receiver:
     pc_ip: "10.42.0.1"  # 唯一允许的控制来源
     command_port: 45005  # 独立控制 UDP 端口
     output_topic: /cmd_vel  # 狗端厂家速度输入
+    require_synchronized_clock: true  # 无线模式改为false，命令新鲜度由本地steady看门狗保证

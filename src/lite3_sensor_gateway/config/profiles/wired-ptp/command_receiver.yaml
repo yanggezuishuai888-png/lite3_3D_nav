@@ -1,0 +1,7 @@
+lite3_command_receiver:
+  ros__parameters:
+    bind_ip: "10.42.0.2"
+    pc_ip: "10.42.0.1"
+    command_port: 45005
+    output_topic: /cmd_vel
+    require_synchronized_clock: true

@@ -12,6 +12,7 @@ class CommandSender : public rclcpp::Node {
   sockaddr_in destination_;
   uint64_t session_, sequence_ = 0;
   bool time_valid_ = false, active_ = false;
+  bool require_synchronized_clock_ = true;
   double last_status_ = 0;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr command_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr status_sub_;
@@ -20,10 +21,11 @@ class CommandSender : public rclcpp::Node {
   void send(const geometry_msgs::msg::Twist &command) {
     Envelope e;
     e.type = Type::CmdVel;
-    e.clock = ClockDomain::System;
+    e.clock = require_synchronized_clock_ ? ClockDomain::System : ClockDomain::Unknown;
     e.session = session_;
     e.sequence = ++sequence_;
-    e.source_ns = e.sent_ns = system_ns();
+    e.sent_ns = system_ns();
+    e.source_ns = require_synchronized_clock_ ? e.sent_ns : 0;
     if (!socket_.send(fragment(e, encode(command)).front(), destination_))
       RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "command UDP send failed: %s",
                             strerror(errno));
@@ -41,6 +43,8 @@ public:
     if (!session_)
       session_ = 1;
     const auto input = declare_parameter<std::string>("input_topic", "/cmd_vel");
+    require_synchronized_clock_ =
+        declare_parameter<bool>("require_synchronized_clock", true);
     const auto status = declare_parameter<std::string>("time_valid_topic", "/lite3/gateway/time_valid");
     status_sub_ = create_subscription<std_msgs::msg::Bool>(
         status, rclcpp::QoS(1).reliable(),
@@ -69,11 +73,11 @@ public:
         active_ = false;
       }
     });
-    RCLCPP_INFO(get_logger(), "PC %s -> dog UDP %s:%d; input %s; clock gate %s",
+    RCLCPP_INFO(get_logger(), "PC %s -> dog UDP %s:%d; input %s; safety gate %s; synchronized_clock=%s",
                 get_parameter("bind_ip").as_string().c_str(),
                 get_parameter("dog_ip").as_string().c_str(),
                 static_cast<int>(get_parameter("command_port").as_int()), input.c_str(),
-                status.c_str());
+                status.c_str(), require_synchronized_clock_ ? "true" : "false");
   }
 };
 

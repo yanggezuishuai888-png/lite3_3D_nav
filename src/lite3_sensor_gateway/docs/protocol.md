@@ -1,4 +1,4 @@
-# UDP protocol v2
+# UDP protocol v2/v3
 
 This application protocol carries explicitly encoded fields, not native C/C++ structures and not ROS CDR. Integers and IEEE-754 binary64 fields use big endian. Raw image bytes retain the declared Image.is_bigendian and row padding. Both peers must run compatible protocol code.
 
@@ -7,7 +7,7 @@ This application protocol carries explicitly encoded fields, not native C/C++ st
 | Byte offset | Length | Meaning |
 |---|---|---|
 | 0 | 4 | Magic 0x4c334757 / ASCII L3GW |
-| 4 | 1 | Version = 2 |
+| 4 | 1 | Version = 2 (unprotected) or 3 (image XOR FEC) |
 | 5 | 1 | Message type |
 | 6 | 1 | Source clock: 0 unknown, 1 steady, 2 system |
 | 7 | 1 | Flags: 0 raw, 1 zlib-compressed depth (raw or aligned) |
@@ -19,13 +19,15 @@ This application protocol carries explicitly encoded fields, not native C/C++ st
 | 48 | 4 | Full wire payload length |
 | 52 | 4 | zlib CRC32 of full wire payload |
 | 56 | 2 | Fragment index, starting at 0 |
-| 58 | 2 | Fragment count |
+| 58 | 2 | Total datagram count, including v3 parity datagrams |
 | 60 | 2 | This fragment's payload length |
-| 62 | 2 | Reserved = 0 |
+| 62 | 2 | v2: reserved = 0; v3: data-fragment count |
 
-Max datagram 1200 bytes; max fragment data 1136. All but last fragment must have exactly 1136 bytes. Max message payload 16 MiB, max 4 concurrent assemblies and 32 MiB allocated per reassembler. Assembly expires 250 ms after the first fragment is received, without retries. Frame loss is acceptable; partial image publication is forbidden. Sequences are assigned when dequeued for sending; replacement in the sender latest-only queue is counted separately in sender logs, not reflected by sequence gaps.
+Max datagram 1200 bytes; max fragment data 1136. All but the last data fragment must have exactly 1136 bytes. Max message payload 16 MiB, max 4 concurrent assemblies and 32 MiB allocated per reassembler. Assembly expires 250 ms after the first fragment is received, without retries. Frame loss is acceptable; partial image publication is forbidden. Sequences are assigned when dequeued for sending; replacement in the sender latest-only queue is counted separately in sender logs, not reflected by sequence gaps.
 
-On the telemetry channel this implementation restricts full payload to 1136 bytes, which fits the current IMU, odometry and RealSense calibration. Very long frame IDs or unusually large calibration messages exceeding this bound are rejected. Image fragments only arrive on the image channel. CRC validates accidental corruption, not sender authenticity. Protocol v2 requires updating sender and receiver together; v1 is rejected.
+Protocol v3 is only valid for image types. It appends one 1136-byte XOR parity datagram to every group of up to ten data fragments. Parity indices start at `data_fragment_count`, in group order. A receiver can reconstruct exactly one missing data fragment in each group; two or more losses in the same group remain incomplete and are rejected at the normal deadline. The original full-payload CRC is verified after recovery, so corrupt recovery cannot be published. A complete frame may be published before trailing parity arrives; such parity is counted separately as late/redundant FEC, not as an old business packet. The receiver accepts both v2 and v3, permitting receiver-first deployment; a v2 receiver rejects v3.
+
+On the telemetry channel this implementation restricts full payload to 1136 bytes, which fits the current IMU, odometry and RealSense calibration. Very long frame IDs or unusually large calibration messages exceeding this bound are rejected. Image fragments only arrive on the image channel. CRC validates accidental corruption, not sender authenticity. Protocol v1 is rejected.
 
 ## Type IDs and payloads
 
@@ -38,7 +40,7 @@ Strings and byte arrays have a u32 length followed by that many bytes. Max strin
 - 5 Handle: linear xyz, angular xyz.
 - 6 Depth: header, u32 height, u32 width, encoding string (`16UC1`), u8 bigendian, u32 step, f64 metres/count scale, length-prefixed image data. Dimensions <=8192, step>=2*width, exact step*height data size. If flag=1, whole payload is replaced by a u32 uncompressed byte count followed by zlib-compressed bytes. Decompression rejects declared lengths over 16 MiB and mismatched resulting lengths.
 - 7 CameraInfo: header, u32 height/width, distortion model string, u32 D count (<=64), D floats, K[9], R[9], P[12], u32 binning x/y, u32 ROI x/y/height/width, u8 do_rectify.
-- 8 Color: header, u32 height/width, encoding string (`rgb8` or `bgr8`), u8 bigendian, u32 step, length-prefixed raw image data. Row padding is preserved. No JPEG or zlib compression is applied.
+- 8 Color: with flag 0, header, u32 height/width, encoding string (`rgb8` or `bgr8`), u8 bigendian, u32 step, and length-prefixed raw image data; row padding is preserved. With flag 2, the payload is a bounded metadata header followed by a JPEG byte array. The receiver decodes it back to the declared `rgb8`/`bgr8` ROS image before publication.
 - 9 AlignedDepth: same payload and optional zlib compression as type 6, with its own sequence and topic.
 - 10 ColorInfo: same payload as type 7, for RGB calibration.
 - 11 AlignedInfo: same payload as type 7, for depth aligned to RGB.

@@ -25,6 +25,7 @@ inline sockaddr_in address(const std::string &ip, int port) {
 }
 class Socket {
   int fd_ = -1;
+  bool rx_overflow_enabled_ = false;
 
 public:
   Socket(const std::string &ip, int port) {
@@ -34,6 +35,11 @@ public:
       throw std::runtime_error("socket failed");
     int size = 4 * 1024 * 1024;
     setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+    int enabled = 1;
+#ifdef SO_RXQ_OVFL
+    rx_overflow_enabled_ =
+        setsockopt(fd_, SOL_SOCKET, SO_RXQ_OVFL, &enabled, sizeof(enabled)) == 0;
+#endif
     if (bind(fd_, reinterpret_cast<sockaddr *>(&a), sizeof(a)) < 0 ||
         fcntl(fd_, F_SETFL, O_NONBLOCK) < 0) {
       int e = errno;
@@ -49,6 +55,33 @@ public:
   Socket(const Socket &) = delete;
   Socket &operator=(const Socket &) = delete;
   int fd() const { return fd_; }
+  bool rx_overflow_enabled() const { return rx_overflow_enabled_; }
+  ssize_t receive(uint8_t *buffer, size_t size, sockaddr_in &from,
+                  uint32_t &overflow_count) const {
+    iovec vector{buffer, size};
+    char control[CMSG_SPACE(sizeof(uint32_t))]{};
+    msghdr message{};
+    message.msg_name = &from;
+    message.msg_namelen = sizeof(from);
+    message.msg_iov = &vector;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    message.msg_controllen = sizeof(control);
+    const auto received = recvmsg(fd_, &message, 0);
+#ifdef SO_RXQ_OVFL
+    if (received >= 0) {
+      for (auto *header = CMSG_FIRSTHDR(&message); header;
+           header = CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SO_RXQ_OVFL &&
+            header->cmsg_len >= CMSG_LEN(sizeof(uint32_t))) {
+          std::memcpy(&overflow_count, CMSG_DATA(header), sizeof(overflow_count));
+          break;
+        }
+      }
+    }
+#endif
+    return received;
+  }
   bool send(const Bytes &b, const sockaddr_in &a) {
     return sendto(fd_, b.data(), b.size(), 0, reinterpret_cast<const sockaddr *>(&a), sizeof(a)) ==
            static_cast<ssize_t>(b.size());

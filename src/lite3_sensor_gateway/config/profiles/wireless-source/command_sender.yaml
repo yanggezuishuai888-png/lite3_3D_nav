@@ -1,0 +1,9 @@
+# Wi-Fi command freshness must not compare unsynchronized wall clocks.
+lite3_command_sender:
+  ros__parameters:
+    bind_ip: "192.168.50.1"
+    dog_ip: "192.168.50.2"
+    command_port: 45005
+    input_topic: /cmd_vel
+    time_valid_topic: /lite3/gateway/link_valid
+    require_synchronized_clock: false

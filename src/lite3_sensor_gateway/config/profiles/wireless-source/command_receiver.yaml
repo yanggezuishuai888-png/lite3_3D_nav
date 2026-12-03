@@ -1,0 +1,9 @@
+# Session/sequence validation rejects replay and reordering. The dog-local
+# steady-clock watchdog publishes zero velocity after 250 ms without commands.
+lite3_command_receiver:
+  ros__parameters:
+    bind_ip: "192.168.50.2"
+    pc_ip: "192.168.50.1"
+    command_port: 45005
+    output_topic: /cmd_vel
+    require_synchronized_clock: false

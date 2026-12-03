@@ -1,0 +1,13 @@
+[Unit]
+Description=Lite3 dedicated Wi-Fi link watchdog
+Wants=NetworkManager.service
+After=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/lite3-wifi-link-watchdog
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

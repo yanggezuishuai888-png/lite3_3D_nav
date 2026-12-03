@@ -59,6 +59,9 @@ if(BUILD_TESTING)
   add_test(NAME clock_gate_integration COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/run_integration.py ${CMAKE_CURRENT_BINARY_DIR} blocked)
   set_tests_properties(clock_gate_integration PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE)
+  add_test(NAME source_time_integration COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/run_integration.py ${CMAKE_CURRENT_BINARY_DIR} source)
+  set_tests_properties(source_time_integration PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
   set_tests_properties(gateway_integration PROPERTIES RUN_SERIAL TRUE)
 endif()
 install(TARGETS sender receiver command_sender command_receiver DESTINATION lib/${PROJECT_NAME})

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="74">
+    <General>
+      <!-- Domain 74 is a PC-local bus. The dog/PC transport is the custom UDP
+           gateway, so DDS must never select ap0 or another physical interface. -->
+      <Interfaces>
+        <NetworkInterface name="lo" multicast="true" priority="default" />
+      </Interfaces>
+      <AllowMulticast>true</AllowMulticast>
+      <MaxMessageSize>65500B</MaxMessageSize>
+    </General>
+    <Internal>
+      <SocketReceiveBufferSize min="8MiB" />
+    </Internal>
+  </Domain>
+</CycloneDDS>

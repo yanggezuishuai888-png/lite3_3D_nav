@@ -241,8 +241,9 @@ int main(int argc, char **argv) {
     rclcpp::shutdown();
     return 1;
   }
-  auto imu = n->create_publisher<sensor_msgs::msg::Imu>("/imu/data", qos);
-  auto odom = n->create_publisher<nav_msgs::msg::Odometry>("/leg_odom2", qos);
+  auto motion_qos = rclcpp::QoS(rclcpp::KeepLast(200)).reliable();
+  auto imu = n->create_publisher<sensor_msgs::msg::Imu>("/imu/data", motion_qos);
+  auto odom = n->create_publisher<nav_msgs::msg::Odometry>("/leg_odom2", motion_qos);
   auto handle = n->create_publisher<geometry_msgs::msg::Twist>("/handle_state", qos);
   auto ultrasound =
       n->create_publisher<std_msgs::msg::Float64>("/us_publisher/ultrasound_distance", qos);

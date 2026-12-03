@@ -1,0 +1,8 @@
+lite3_command_sender:
+  ros__parameters:
+    bind_ip: "10.42.0.1"
+    dog_ip: "10.42.0.2"
+    command_port: 45005
+    input_topic: /cmd_vel
+    time_valid_topic: /lite3/gateway/time_valid
+    require_synchronized_clock: true

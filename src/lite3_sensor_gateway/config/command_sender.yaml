@@ -5,3 +5,4 @@ lite3_command_sender:
     command_port: 45005  # 独立控制 UDP 端口
     input_topic: /cmd_vel  # PC 导航速度输入
     time_valid_topic: /lite3/gateway/time_valid  # 跨机时间门控
+    require_synchronized_clock: true  # 无线模式改为false，依靠session/sequence和狗端本地看门狗

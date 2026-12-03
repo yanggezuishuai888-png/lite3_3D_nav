@@ -2,30 +2,37 @@
 # 图像端口 45003，以及输入话题和图像速率。
 lite3_gateway_sender:
   ros__parameters:
-    bind_ip: "10.42.0.2"
-    pc_ip: "10.42.0.1"
-    telemetry_port: 45001
-    image_port: 45003
-    enable_depth: false  # 原始深度可选；建图优先使用对齐深度
-    enable_color: true
-    enable_aligned_depth: true
-    compress_depth: true
-    image_max_mbps: 1000.0
-    depth_max_hz: 15.0
-    color_max_hz: 15.0
-    depth_scale_m: 0.001
-    clock_holdover_seconds: 5.0  # 短时探测调度抖动期间沿用最后合格估计；真实时钟跳变仍立即锁死
-    motion_clock_domain: 1  # 0=unknown, 1=steady, 2=system; source driver uses steady
-    camera_clock_domain: 2  # 相机驱动输出系统时间
-    imu_topic: /imu/data
-    odom_topic: /leg_odom2
-    ultrasound_topic: /us_publisher/ultrasound_distance
-    handle_topic: /handle_state
-    camera_tf_topic: /tf_static  # 仅转发相机内部四条静态变换
-    status_prefix: /sensor_status
-    depth_topic: /camera/depth/image_rect_raw
-    camera_info_topic: /camera/depth/camera_info
-    color_topic: /camera/color/image_raw
-    color_info_topic: /camera/color/camera_info
-    aligned_depth_topic: /camera/aligned_depth_to_color/image_raw
-    aligned_depth_info_topic: /camera/aligned_depth_to_color/camera_info
+    bind_ip: "10.42.0.2"  # 狗端网线地址
+    pc_ip: "10.42.0.1"  # PC 网线地址
+    telemetry_port: 45001  # 底盘与状态 UDP 端口
+    image_port: 45003  # 图像 UDP 端口
+    enable_depth: false  # 是否转发原始深度及内参
+    enable_color: true  # 是否转发 RGB 及内参
+    enable_aligned_depth: true  # 是否转发对齐深度及内参
+    compress_depth: true  # 深度数据启用无损压缩
+    color_jpeg_quality: 90  # RGB 使用 JPEG 压缩质量，0 为关闭
+    camera_max_age_ms: 250  # 相机帧龄诊断门限；超出时拒绝转发
+    image_qos_depth: 1  # 图像订阅仅保留最新一帧
+    motion_qos_depth: 200  # IMU/里程计使用 Reliable 并缓存短时突发
+    imu_fifo_depth: 512  # Sender 内部 IMU 有界 FIFO 深度
+    odom_fifo_depth: 128  # Sender 内部足式里程计有界 FIFO 深度
+    image_max_mbps: 1000.0  # 图像通道发送上限，Mbit/s
+    depth_max_hz: 15.0  # 深度图最大发送频率，Hz
+    color_max_hz: 15.0  # RGB 图最大发送频率，Hz
+    depth_scale_m: 0.001  # 深度原始值对应的米数
+    clock_holdover_seconds: 5.0
+    require_peer_clock_for_publish: true  # 有线PTP模式；无线源时间模式改为false
+    motion_clock_domain: 1  # 底盘原始戳使用单调时钟
+    camera_clock_domain: 2  # 相机原始戳使用系统时钟
+    imu_topic: /imu/data  # 狗端 IMU 输入话题
+    odom_topic: /leg_odom2  # 狗端足式里程计输入话题
+    ultrasound_topic: /us_publisher/ultrasound_distance  # 狗端超声波输入话题
+    handle_topic: /handle_state  # 狗端遥控状态输入话题
+    camera_tf_topic: /tf_static  # 相机内部静态 TF 输入话题
+    status_prefix: /sensor_status  # 传感器存活状态话题前缀
+    depth_topic: /camera/depth/image_rect_raw  # 原始深度图输入话题
+    camera_info_topic: /camera/depth/camera_info  # 原始深度内参输入话题
+    color_topic: /camera/color/image_raw  # RGB 图输入话题
+    color_info_topic: /camera/color/camera_info  # RGB 内参输入话题
+    aligned_depth_topic: /camera/aligned_depth_to_color/image_raw  # 对齐深度图输入话题
+    aligned_depth_info_topic: /camera/aligned_depth_to_color/camera_info  # 对齐深度内参输入话题

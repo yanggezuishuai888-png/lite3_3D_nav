@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -12,6 +13,7 @@ static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559,
 using Bytes = std::vector<uint8_t>;
 constexpr size_t kHeaderSize = 64, kDatagramSize = 1200, kChunkSize = kDatagramSize - kHeaderSize;
 constexpr size_t kMaxMessage = 16 * 1024 * 1024;
+constexpr uint16_t kFecGroupSize = 10;
 enum class Type : uint8_t {
   Heartbeat = 1,
   Imu = 2,
@@ -136,15 +138,28 @@ struct Envelope {
 struct Fragment {
   Envelope env;
   uint32_t total = 0, crc = 0;
-  uint16_t index = 0, count = 0;
+  uint16_t index = 0, count = 0, data_count = 0;
+  bool fec = false, parity = false;
   Bytes data;
 };
 struct Message {
   Envelope env;
   Bytes payload;
+  uint16_t fragment_count = 0;
+  uint16_t fec_packet_count = 0, fec_received_count = 0, fec_recovered_count = 0;
+  uint64_t reassembly_ns = 0;
+};
+struct IncompleteAssembly {
+  Envelope env;
+  uint32_t total_bytes = 0;
+  uint16_t fragment_count = 0, received_count = 0;
+  uint16_t fec_packet_count = 0, fec_received_count = 0, fec_recovered_count = 0;
+  uint64_t age_ns = 0;
+  bool evicted = false;
+  std::vector<uint16_t> missing_indices;
 };
 uint32_t checksum(const Bytes &b);
-std::vector<Bytes> fragment(const Envelope &e, const Bytes &payload);
+std::vector<Bytes> fragment(const Envelope &e, const Bytes &payload, bool fec = false);
 Fragment parse_fragment(const Bytes &packet);
 Bytes compress_payload(const Bytes &b);
 Bytes decompress_payload(const Bytes &b);
@@ -153,19 +168,26 @@ class Reassembler {
     Fragment first;
     Bytes data;
     std::vector<bool> seen;
+    std::vector<Bytes> parity_data;
+    std::vector<bool> parity_seen;
     size_t received = 0;
+    size_t parity_received = 0, recovered = 0;
     double started = 0;
   };
   std::map<std::pair<uint8_t, uint64_t>, Pending> pending_;
   size_t allocated_ = 0;
   double timeout_;
   uint64_t session_ = 0;
+  std::deque<IncompleteAssembly> incomplete_;
+  void record_incomplete(const Pending &pending, double now, bool evicted);
+  void recover(Pending &pending, uint16_t block);
 
 public:
   uint64_t expired = 0, duplicates = 0, evicted = 0;
   explicit Reassembler(double timeout = 0.25) : timeout_(timeout) {}
   bool accept(const Fragment &f, double now, Message &out);
   void expire(double now);
+  std::vector<IncompleteAssembly> take_incomplete();
   void clear() {
     pending_.clear();
     allocated_ = 0;

@@ -5,6 +5,8 @@
 namespace lite3_gateway {
 struct ClockStatusData {
   bool qualified = false;
+  bool source_qualified = false;
+  bool peer_qualified = false;
   int64_t peer_offset_ns = 0;
   uint64_t peer_bound_ns = 0, peer_rtt_ns = 0, mapping_uncertainty_ns = 0;
   uint64_t probe_age_ns = 0, clock_jumps = 0;

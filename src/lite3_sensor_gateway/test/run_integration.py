@@ -8,7 +8,9 @@ import subprocess
 import sys
 
 build = Path(sys.argv[1]).resolve()
-blocked = len(sys.argv) > 2 and sys.argv[2] == 'blocked'
+mode = sys.argv[2] if len(sys.argv) > 2 else 'wired'
+blocked = mode == 'blocked'
+source_only = mode == 'source'
 logs = build / 'integration-logs'
 logs.mkdir(exist_ok=True)
 processes = []
@@ -35,11 +37,19 @@ def start(binary, name, domain, params):
 
 try:
     shared = {'bind_ip': '127.0.0.1', 'telemetry_port': ports[0], 'image_port': ports[1]}
-    receiver = start('receiver', 'receiver', 82,
-                     dict(shared, sender_ip='127.0.0.1', reply_time_probes='false' if blocked else 'true'))
+    receiver = start(
+        'receiver', 'receiver', 82,
+        dict(
+            shared,
+            sender_ip='127.0.0.1',
+            reply_time_probes='false' if blocked or source_only else 'true',
+            require_peer_clock_for_publish='false' if source_only else 'true',
+        ),
+    )
     sender = start('sender', 'sender', 81,
                    dict(shared, pc_ip='127.0.0.1', enable_color='true',
-                        enable_aligned_depth='true', image_max_mbps=200.0))
+                        enable_aligned_depth='true', image_max_mbps=200.0,
+                        require_peer_clock_for_publish='false' if source_only else 'true'))
     checker = start('integration_fixture', 'checker', 82, {'mode': 'blocked' if blocked else 'check'})
     publisher = start('integration_fixture', 'publisher', 81, {'mode': 'publish'})
     result = checker.wait(timeout=25)

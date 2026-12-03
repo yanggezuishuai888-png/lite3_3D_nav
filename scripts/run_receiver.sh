@@ -1,10 +1,28 @@
 #!/usr/bin/env bash
 
 _lite3_receiver_run() {
-  local script_dir workspace pid_file pid wrapper_pid existing existing_pgid existing_args status old_int old_term i
+  local script_dir workspace time_mode_file time_mode profile_root receiver_config command_config
+  local pid_file pid wrapper_pid existing existing_pgid existing_args status old_int old_term i
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 1
   workspace="$(cd "${script_dir}/.." && pwd)" || return 1
   source "${script_dir}/pc_ros_env.bash" || return 1
+
+  time_mode_file="${LITE3_TIME_MODE_FILE:-/etc/lite3/time-mode}"
+  time_mode="$(cat "${time_mode_file}" 2>/dev/null || printf 'wired-ptp')"
+  case "${time_mode}" in
+    wired-ptp|wireless-source) ;;
+    *)
+      printf 'Unknown Lite3 time mode in %s: %s\n' "${time_mode_file}" "${time_mode}" >&2
+      return 1
+      ;;
+  esac
+  profile_root="${LITE3_GATEWAY_PROFILE_ROOT:-${workspace}/src/lite3_sensor_gateway/config/profiles}"
+  receiver_config="${profile_root}/${time_mode}/receiver.yaml"
+  command_config="${profile_root}/${time_mode}/command_sender.yaml"
+  if [[ ! -r "${receiver_config}" || ! -r "${command_config}" ]]; then
+    printf 'Gateway profile is incomplete: %s\n' "${profile_root}/${time_mode}" >&2
+    return 1
+  fi
 
   pid_file="/tmp/lite3_sensor_gateway_receiver_${UID}.pid"
   if [[ -f "${pid_file}" ]]; then
@@ -33,7 +51,8 @@ _lite3_receiver_run() {
     printf "%s\n" "$$" > "${pid_file}" || exit 1
     exec "$@"
   ' _ "${pid_file}" ros2 launch lite3_sensor_gateway receiver_with_command.launch.py \
-    "receiver_config:=${workspace}/config/receiver.pc.yaml" &
+    "receiver_config:=${receiver_config}" \
+    "command_config:=${command_config}" &
   wrapper_pid=$!
 
   for ((i=0; i<100; i++)); do
@@ -83,7 +102,8 @@ _lite3_receiver_run() {
   trap "_lite3_receiver_stop_group '${pid}' INT" INT
   trap "_lite3_receiver_stop_group '${pid}' TERM" TERM
 
-  printf 'Lite3 receiver and command sender process group started (PID/PGID %s). Press Ctrl+C to stop both.\n' "${pid}"
+  printf 'Lite3 receiver and command sender started in %s mode (PID/PGID %s). Press Ctrl+C to stop both.\n' \
+    "${time_mode}" "${pid}"
   wait "${wrapper_pid}"
   status=$?
 

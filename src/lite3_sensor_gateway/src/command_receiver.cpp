@@ -15,6 +15,7 @@ class CommandReceiver : public rclcpp::Node {
   std::set<uint64_t> retired_;
   double last_command_ = 0, stop_until_ = 0;
   bool active_ = false;
+  bool require_synchronized_clock_ = true;
 
   void receive() {
     for (int i = 0; i < 32; ++i) {
@@ -30,9 +31,14 @@ class CommandReceiver : public rclcpp::Node {
         continue;
       try {
         auto f = parse_fragment(Bytes(buffer, buffer + n));
-        if (f.env.type != Type::CmdVel || f.env.clock != ClockDomain::System ||
+        const bool valid_time = require_synchronized_clock_
+                                    ? (f.env.clock == ClockDomain::System &&
+                                       fresh_command(f.env.source_ns, system_ns()))
+                                    : (f.env.clock == ClockDomain::Unknown &&
+                                       f.env.source_ns == 0);
+        if (f.env.type != Type::CmdVel || !valid_time ||
             f.env.flags || f.count != 1 || f.total != f.data.size() ||
-            checksum(f.data) != f.crc || !fresh_command(f.env.source_ns, system_ns()) ||
+            checksum(f.data) != f.crc ||
             retired_.count(f.env.session))
           continue;
         if (f.env.session != session_) {
@@ -65,6 +71,8 @@ public:
         peer_(address(declare_parameter<std::string>("pc_ip", "10.42.0.1"),
                       get_parameter("command_port").as_int())) {
     const auto output = declare_parameter<std::string>("output_topic", "/cmd_vel");
+    require_synchronized_clock_ =
+        declare_parameter<bool>("require_synchronized_clock", true);
     publisher_ = create_publisher<geometry_msgs::msg::Twist>(
         output, rclcpp::SensorDataQoS().keep_last(1));
     poll_ = create_wall_timer(std::chrono::milliseconds(5), [this] { receive(); });
@@ -78,10 +86,11 @@ public:
       if (stop_until_ > now)
         publisher_->publish(geometry_msgs::msg::Twist{});
     });
-    RCLCPP_INFO(get_logger(), "dog command UDP %s:%d <- PC %s; output %s",
+    RCLCPP_INFO(get_logger(), "dog command UDP %s:%d <- PC %s; output %s; synchronized_clock=%s",
                 get_parameter("bind_ip").as_string().c_str(),
                 static_cast<int>(get_parameter("command_port").as_int()),
-                get_parameter("pc_ip").as_string().c_str(), output.c_str());
+                get_parameter("pc_ip").as_string().c_str(), output.c_str(),
+                require_synchronized_clock_ ? "true" : "false");
   }
 };
 

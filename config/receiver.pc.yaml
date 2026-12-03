@@ -15,3 +15,4 @@ lite3_gateway_receiver:
     image_qos_reliable: false  # 图像使用 Best Effort
     stale_timeout: 2.5
     clock_holdover_seconds: 5.0  # 必须与Sender一致；ClockStatus和心跳超时保持原安全门限
+    require_peer_clock_for_publish: true  # 有线PTP模式；无线源时间模式改为false

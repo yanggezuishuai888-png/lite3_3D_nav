@@ -37,7 +37,8 @@ int main() {
     bool complete = false;
     for (size_t i = 0; i + 1 < packets.size(); ++i)
       complete = a.accept(parse_fragment(packets[i]), 0.01, m);
-    check(complete && m.payload == b && m.env.raw_source_ns == 456 && a.allocated() == 0);
+    check(complete && m.payload == b && m.env.raw_source_ns == 456 && a.allocated() == 0 &&
+          m.fragment_count == packets.size() && m.reassembly_ns == 10000000);
     auto bad = packets;
     bad[1].back() ^= 1;
     rejects([&] {
@@ -53,12 +54,56 @@ int main() {
     check(!a.accept(parse_fragment(packets[0]), 2, m));
     a.expire(3);
     check(a.expired == 1 && a.allocated() == 0);
+    auto incomplete = a.take_incomplete();
+    check(incomplete.size() == 1 && !incomplete[0].evicted &&
+          incomplete[0].fragment_count == packets.size() &&
+          incomplete[0].received_count == 1 &&
+          incomplete[0].missing_indices.size() + 1 == packets.size() &&
+          incomplete[0].missing_indices.front() == 1);
     for (int i = 0; i < 6; ++i) {
       e.sequence = 20 + i;
       auto p = fragment(e, b);
       a.accept(parse_fragment(p[0]), 4, m);
     }
     check(a.evicted == 2 && a.allocated() == 4 * b.size());
+    incomplete = a.take_incomplete();
+    check(incomplete.size() == 2 && incomplete[0].evicted && incomplete[1].evicted);
+
+    // Protocol v3 image FEC: one missing data datagram in an XOR-10 block is recovered.
+    Reassembler fec_assembly;
+    e.type = Type::Depth;
+    e.flags = 0;
+    e.sequence = 40;
+    auto protected_packets = fragment(e, b, true);
+    check(protected_packets.size() == packets.size() + 1);
+    auto parity = parse_fragment(protected_packets.back());
+    check(parity.fec && parity.parity && parity.data_count == packets.size());
+    complete = false;
+    for (size_t i = 0; i < protected_packets.size(); ++i) {
+      if (i == 2)
+        continue;
+      complete = fec_assembly.accept(parse_fragment(protected_packets[i]), 5.0 + i * 0.001, m);
+    }
+    check(complete && m.payload == b && m.fragment_count == packets.size() &&
+          m.fec_packet_count == 1 && m.fec_received_count == 1 &&
+          m.fec_recovered_count == 1);
+
+    // Two losses in the same block exceed XOR-10 capability and remain diagnosable.
+    Reassembler fec_failure;
+    e.sequence = 41;
+    protected_packets = fragment(e, b, true);
+    for (size_t i = 0; i < protected_packets.size(); ++i)
+      if (i != 2 && i != 3)
+        check(!fec_failure.accept(parse_fragment(protected_packets[i]), 6.0, m));
+    fec_failure.expire(7.0);
+    incomplete = fec_failure.take_incomplete();
+    check(incomplete.size() == 1 && incomplete[0].missing_indices.size() == 2 &&
+          incomplete[0].missing_indices[0] == 2 && incomplete[0].missing_indices[1] == 3 &&
+          incomplete[0].fec_packet_count == 1 && incomplete[0].fec_received_count == 1);
+
+    e.type = Type::Heartbeat;
+    e.sequence = 42;
+    rejects([&] { fragment(e, Bytes{1, 2, 3}, true); });
     check(decompress_payload(compress_payload(b)) == b);
     rejects([&] { decompress_payload(Bytes{1, 2, 3}); });
     Writer w;
