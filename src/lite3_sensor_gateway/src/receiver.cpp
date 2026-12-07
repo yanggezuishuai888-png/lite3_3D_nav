@@ -1,5 +1,6 @@
 #include "lite3_sensor_gateway/codecs.hpp"
 #include "lite3_sensor_gateway/frame_trace.hpp"
+#include "lite3_sensor_gateway/image_audit.hpp"
 #include "lite3_sensor_gateway/net.hpp"
 #include "lite3_sensor_gateway/time_sync.hpp"
 #include <array>
@@ -10,6 +11,7 @@
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <poll.h>
 #include <pthread.h>
 #include <rclcpp/rclcpp.hpp>
@@ -37,12 +39,13 @@ struct Stream {
 class Receiver : public rclcpp::Node {
   std::unique_ptr<Socket> telemetry_, images_;
   std::unique_ptr<FrameTrace> frame_trace_;
+  std::unique_ptr<ImageAudit> image_audit_;
   sockaddr_in peer_{};
   Reassembler small_, large_;
   std::atomic<uint64_t> session_{0}, invalid_{0}, foreign_{0}, old_{0};
   std::atomic<uint64_t> probe_replies_{0};
   std::atomic<uint32_t> telemetry_rxq_overflow_{0}, image_rxq_overflow_{0};
-  std::array<std::atomic<uint64_t>, 24> expired_by_type_{}, evicted_by_type_{},
+  std::array<std::atomic<uint64_t>, kTypeSlots> expired_by_type_{}, evicted_by_type_{},
       missing_fragments_by_type_{}, completed_by_type_{}, reassembly_ns_by_type_{},
       max_reassembly_ns_by_type_{}, fec_recovered_by_type_{};
   std::atomic<uint64_t> late_fec_parity_{0};
@@ -53,6 +56,21 @@ class Receiver : public rclcpp::Node {
   mutable std::mutex state_mutex_;
   std::map<Type, Stream> streams_;
   bool source_time_, camera_source_time_;
+  bool stereo_ir_ = false;
+  static constexpr uint64_t kStereoPairMaxAgeNs = 250000000;
+  using StereoPair = std::array<Message, 2>;
+  struct PartialStereoPair {
+    std::array<std::optional<Message>, 2> images;
+    uint64_t first_fragment_ns;
+  };
+  std::map<uint64_t, PartialStereoPair> stereo_partial_;
+  std::optional<StereoPair> stereo_latest_;
+  uint64_t last_stereo_sequence_ = 0, last_stereo_stamp_ = 0;
+  std::mutex stereo_publish_mutex_;
+  std::atomic<uint64_t> stereo_unmatched_{0}, stereo_replaced_{0}, stereo_published_{0};
+  std::array<std::optional<sensor_msgs::msg::CameraInfo>, 2> infrared_info_;
+  std::array<rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr, 2> infrared_;
+  std::array<rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr, 2> infrared_calibration_;
   bool require_peer_clock_for_publish_ = true;
   bool clock_step_latched_ = false, have_clock_status_ = false, reply_time_probes_ = true;
   double clock_status_received_ = 0;
@@ -69,8 +87,8 @@ class Receiver : public rclcpp::Node {
   std::map<Type, std::deque<Message>> motion_pending_;
   std::map<Type, std::deque<Message>> telemetry_pending_;
   std::map<Type, Message> image_latest_;
-  std::array<size_t, 24> telemetry_queue_limits_{};
-  std::array<std::atomic<uint64_t>, 24> telemetry_queue_dropped_{},
+  std::array<size_t, kTypeSlots> telemetry_queue_limits_{};
+  std::array<std::atomic<uint64_t>, kTypeSlots> telemetry_queue_dropped_{},
       image_overwritten_{}, published_by_type_{};
   Type last_telemetry_type_ = Type::Heartbeat;
   Type last_image_type_ = Type::Depth;
@@ -176,7 +194,17 @@ class Receiver : public rclcpp::Node {
         expired_by_type_[index].fetch_add(1, std::memory_order_relaxed);
       missing_fragments_by_type_[index].fetch_add(event.missing_indices.size(),
                                                    std::memory_order_relaxed);
-      if (is_image(event.env.type)) {
+      if (is_image(event.env.type) && image_audit_->enabled()) {
+        image_audit_->record(ImageAudit::Receive, ImageStage::ReassemblyStart, event.env,
+                             0, 0, event.first_fragment_ns);
+        image_audit_->record(ImageAudit::Receive,
+                             event.evicted ? ImageStage::Evicted : ImageStage::Expired,
+                             event.env, event.fragment_count, event.missing_indices.size());
+        for (size_t i = 0; i < std::min<size_t>(16, event.missing_indices.size()); ++i)
+          image_audit_->record(ImageAudit::Receive, ImageStage::MissingFragment, event.env,
+                               event.missing_indices[i]);
+      }
+      if (is_image(event.env.type) && frame_trace_->enabled()) {
         std::ostringstream indices;
         for (size_t i = 0; i < event.missing_indices.size(); ++i) {
           if (i)
@@ -196,10 +224,13 @@ class Receiver : public rclcpp::Node {
     if ((m.env.type == Type::Imu || m.env.type == Type::Odom ||
          m.env.type == Type::Depth || m.env.type == Type::Color ||
          m.env.type == Type::AlignedDepth || m.env.type == Type::CameraInfo ||
-         m.env.type == Type::ColorInfo || m.env.type == Type::AlignedInfo) && !time_ready()) {
-      if (is_image(m.env.type))
+         m.env.type == Type::ColorInfo || m.env.type == Type::AlignedInfo ||
+         m.env.type == Type::InfraLeftInfo || m.env.type == Type::InfraRightInfo) && !time_ready()) {
+      if (is_image(m.env.type)) {
+        image_audit_->record(ImageAudit::Publish, ImageStage::GateRejected, m.env);
         frame_trace_->record("pc_gate_rejected", m.env.type, m.env.sequence,
                              m.env.source_ns, m.payload.size());
+      }
       return;
     }
     switch (m.env.type) {
@@ -277,9 +308,25 @@ class Receiver : public rclcpp::Node {
       aligned_calibration_->publish(copy);
       break;
     }
+    case Type::InfraLeftInfo:
+    case Type::InfraRightInfo: {
+      auto info = decode_info(m.payload);
+      check_source_stamp(m, info.header.stamp);
+      const size_t side = m.env.type == Type::InfraRightInfo ? 1 : 0;
+      normalize_infra_frame(info, side);
+      if (!info.width || !info.height || info.p[0] <= 0 || info.p[5] <= 0 ||
+          (side == 1 && info.p[3] >= 0))
+        throw std::runtime_error("invalid stereo CameraInfo projection");
+      std::lock_guard<std::mutex> session_lock(stereo_publish_mutex_);
+      std::lock_guard<std::mutex> lock(calibration_mutex_);
+      if (m.env.session == session_.load(std::memory_order_acquire))
+        infrared_info_[side] = std::move(info);
+      break;
+    }
     case Type::Depth: {
       double scale;
       auto v = decode_depth(m.env.flags ? decompress_payload(m.payload) : m.payload, scale);
+      image_audit_->record(ImageAudit::Publish, ImageStage::Decoded, m.env, v.data.size());
       frame_trace_->record("pc_decoded", m.env.type, m.env.sequence,
                            m.env.source_ns, v.data.size());
       check_source_stamp(m, v.header.stamp);
@@ -289,18 +336,21 @@ class Receiver : public rclcpp::Node {
       units.data = scale;
       scale_->publish(units);
       depth_->publish(v);
+      image_audit_->record(ImageAudit::Publish, ImageStage::Published, m.env);
       frame_trace_->record("pc_ros_published", m.env.type, m.env.sequence,
                            m.env.source_ns, v.data.size());
       break;
     }
     case Type::Color: {
       auto v = m.env.flags == 2 ? decode_color_jpeg(m.payload) : decode_color(m.payload);
+      image_audit_->record(ImageAudit::Publish, ImageStage::Decoded, m.env, v.data.size());
       frame_trace_->record("pc_decoded", m.env.type, m.env.sequence,
                            m.env.source_ns, v.data.size());
       check_source_stamp(m, v.header.stamp);
       timestamp(v, camera_source_time_);
       repeat_info_for_image(Type::Color, color_calibration_, v);
       color_->publish(v);
+      image_audit_->record(ImageAudit::Publish, ImageStage::Published, m.env);
       frame_trace_->record("pc_ros_published", m.env.type, m.env.sequence,
                            m.env.source_ns, v.data.size());
       break;
@@ -308,6 +358,7 @@ class Receiver : public rclcpp::Node {
     case Type::AlignedDepth: {
       double scale;
       auto v = decode_depth(m.env.flags ? decompress_payload(m.payload) : m.payload, scale);
+      image_audit_->record(ImageAudit::Publish, ImageStage::Decoded, m.env, v.data.size());
       frame_trace_->record("pc_decoded", m.env.type, m.env.sequence,
                            m.env.source_ns, v.data.size());
       check_source_stamp(m, v.header.stamp);
@@ -317,6 +368,7 @@ class Receiver : public rclcpp::Node {
       units.data = scale;
       scale_->publish(units);
       aligned_depth_->publish(v);
+      image_audit_->record(ImageAudit::Publish, ImageStage::Published, m.env);
       frame_trace_->record("pc_ros_published", m.env.type, m.env.sequence,
                            m.env.source_ns, v.data.size());
       break;
@@ -329,13 +381,22 @@ class Receiver : public rclcpp::Node {
         clock_status_received_ = steady_seconds();
       }
       break;
-    case Type::CameraTf: {
-      auto transforms = decode_camera_tf(m.payload);
-      if (transforms.transforms.size() != kCameraInternalTfCount)
+    case Type::CameraTf:
+    case Type::StereoTf: {
+      const bool stereo = m.env.type == Type::StereoTf;
+      auto transforms = decode_camera_tf(m.payload, stereo);
+      if (transforms.transforms.size() != (stereo ? kStereoInternalTfCount : kCameraInternalTfCount))
         throw std::runtime_error("incomplete camera internal TF");
       for (auto &transform : transforms.transforms)
         transform.header.stamp = now();
-      camera_tf_broadcaster_->sendTransform(transforms.transforms);
+      if (stereo) {
+        std::lock_guard<std::mutex> lock(stereo_publish_mutex_);
+        if (m.env.session != session_.load(std::memory_order_acquire))
+          break;
+        camera_tf_broadcaster_->sendTransform(transforms.transforms);
+      } else {
+        camera_tf_broadcaster_->sendTransform(transforms.transforms);
+      }
       break;
     }
     default: {
@@ -426,6 +487,7 @@ class Receiver : public rclcpp::Node {
   }
   void reset_for_session(const Message &hello) {
     validate_heartbeat(hello);
+    std::lock_guard<std::mutex> stereo_guard(stereo_publish_mutex_);
     const auto previous = session_.load(std::memory_order_acquire);
     if (previous) {
       retired_.insert(previous);
@@ -446,6 +508,7 @@ class Receiver : public rclcpp::Node {
       have_info_ = false;
       have_color_info_ = false;
       have_aligned_info_ = false;
+      infrared_info_ = {};
     }
     {
       std::lock_guard<std::mutex> lock(motion_queue_mutex_);
@@ -458,8 +521,11 @@ class Receiver : public rclcpp::Node {
     {
       std::lock_guard<std::mutex> lock(image_queue_mutex_);
       image_latest_.clear();
+      stereo_partial_.clear();
+      stereo_latest_.reset();
+      last_stereo_sequence_ = last_stereo_stamp_ = 0;
+      session_.store(hello.env.session, std::memory_order_release);
     }
-    session_.store(hello.env.session, std::memory_order_release);
     record_stream(hello);
     reset_status_requested_.store(true, std::memory_order_release);
     motion_ready_.notify_all();
@@ -496,12 +562,145 @@ class Receiver : public rclcpp::Node {
     queue.push_back(std::move(message));
     telemetry_ready_.notify_one();
   }
+  static size_t infra_side(Type type) { return type == Type::InfraRight ? 1 : 0; }
+
+  template <class M> static void normalize_infra_frame(M &value, size_t side) {
+    // The stock driver labels both streams with the left optical frame.
+    const auto &frame = value.header.frame_id;
+    if (frame != kInfraLeftFrame && (side == 0 || frame != kInfraRightFrame))
+      throw std::runtime_error("unexpected stereo optical frame");
+    value.header.frame_id = side == 0 ? kInfraLeftFrame : kInfraRightFrame;
+  }
+
+  void expire_stereo_locked(uint64_t now) {
+    for (auto it = stereo_partial_.begin(); it != stereo_partial_.end();) {
+      if (now - it->second.first_fragment_ns > kStereoPairMaxAgeNs) {
+        ++stereo_unmatched_;
+        it = stereo_partial_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  bool obsolete_stereo_fragment(const Envelope &env) {
+    std::lock_guard<std::mutex> lock(image_queue_mutex_);
+    if (env.session != session_.load(std::memory_order_acquire) ||
+        env.sequence <= last_stereo_sequence_)
+      return true;
+    const auto it = stereo_partial_.find(env.sequence);
+    return it != stereo_partial_.end() && it->second.images[infra_side(env.type)].has_value();
+  }
+
+  // Called under image_queue_mutex_. Both images have passed reassembly and CRC.
+  void enqueue_stereo(Message message) {
+    const auto env = message.env;
+    const auto now = ImageAudit::now_ns();
+    expire_stereo_locked(now);
+    if (env.session != session_.load(std::memory_order_acquire) ||
+        env.sequence <= last_stereo_sequence_ || env.source_ns <= last_stereo_stamp_)
+      return;
+    if (now - message.first_fragment_ns > kStereoPairMaxAgeNs) {
+      ++stereo_unmatched_;
+      return;
+    }
+    auto it = stereo_partial_.find(env.sequence);
+    if (it == stereo_partial_.end()) {
+      if (stereo_partial_.size() == 4) {
+        ++stereo_unmatched_;
+        if (env.sequence < stereo_partial_.begin()->first)
+          return;
+        stereo_partial_.erase(stereo_partial_.begin());
+      }
+      it = stereo_partial_.emplace(env.sequence, PartialStereoPair{{}, message.first_fragment_ns}).first;
+    }
+    auto &slot = it->second;
+    slot.first_fragment_ns = std::min(slot.first_fragment_ns, message.first_fragment_ns);
+    slot.images[infra_side(env.type)] = std::move(message);
+    if (!slot.images[0] || !slot.images[1])
+      return;
+    if (slot.images[0]->env.source_ns != slot.images[1]->env.source_ns ||
+        slot.images[0]->env.clock != ClockDomain::System ||
+        slot.images[1]->env.clock != ClockDomain::System) {
+      stereo_partial_.erase(it);
+      ++invalid_;
+      ++stereo_unmatched_;
+      return;
+    }
+    if (stereo_latest_) {
+      ++stereo_replaced_;
+      for (const auto &old : *stereo_latest_) {
+        ++image_overwritten_[static_cast<uint8_t>(old.env.type)];
+        image_audit_->record(ImageAudit::Receive, ImageStage::PublishReplaced, old.env);
+      }
+    }
+    stereo_latest_ = StereoPair{std::move(*slot.images[0]), std::move(*slot.images[1])};
+    last_stereo_sequence_ = env.sequence;
+    last_stereo_stamp_ = env.source_ns;
+    stereo_unmatched_ += std::distance(stereo_partial_.begin(), it);
+    stereo_partial_.erase(stereo_partial_.begin(), std::next(it));
+    image_ready_.notify_one();
+  }
+
+  void publish_stereo(const StereoPair &pair) {
+    if (!time_ready()) {
+      for (const auto &message : pair)
+        image_audit_->record(ImageAudit::Publish, ImageStage::GateRejected, message.env);
+      return;
+    }
+    std::array<sensor_msgs::msg::Image, 2> images;
+    for (size_t side = 0; side < pair.size(); ++side) {
+      const auto &message = pair[side];
+      image_audit_->record(ImageAudit::Publish, ImageStage::PublishStart, message.env);
+      if (message.env.flags != 2)
+        throw std::runtime_error("expected stereo JPEG");
+      auto &image = images[side];
+      image = decode_mono_jpeg(message.payload);
+      check_source_stamp(message, image.header.stamp);
+      normalize_infra_frame(image, side);
+      image_audit_->record(ImageAudit::Publish, ImageStage::Decoded, message.env, image.data.size());
+    }
+    if (images[0].width != images[1].width || images[0].height != images[1].height)
+      throw std::runtime_error("stereo image dimensions disagree");
+    std::lock_guard<std::mutex> lock(stereo_publish_mutex_);
+    if (pair[0].env.session != session_.load(std::memory_order_acquire))
+      return;
+    const auto oldest_fragment = std::min(pair[0].first_fragment_ns, pair[1].first_fragment_ns);
+    if (ImageAudit::now_ns() - oldest_fragment > kStereoPairMaxAgeNs) {
+      ++stereo_unmatched_;
+      return;
+    }
+    std::array<std::optional<sensor_msgs::msg::CameraInfo>, 2> info;
+    {
+      std::lock_guard<std::mutex> calibration_lock(calibration_mutex_);
+      info = infrared_info_;
+    }
+    for (size_t side = 0; side < images.size(); ++side) {
+      if (info[side])
+        repeat_info(*info[side], true, infrared_calibration_[side], images[side]);
+      infrared_[side]->publish(images[side]);
+      const auto &message = pair[side];
+      ++published_by_type_[static_cast<uint8_t>(message.env.type)];
+      image_audit_->record(ImageAudit::Publish, ImageStage::Published, message.env);
+      frame_trace_->record("pc_ros_published", message.env.type, message.env.sequence,
+                           message.env.source_ns, images[side].data.size());
+    }
+    ++stereo_published_;
+  }
+
   void enqueue_image(Message message) {
     const auto type = message.env.type;
     const auto index = static_cast<uint8_t>(type);
     std::lock_guard<std::mutex> lock(image_queue_mutex_);
-    if (image_latest_.count(type))
+    if (is_stereo_image(type)) {
+      enqueue_stereo(std::move(message));
+      return;
+    }
+    const auto previous = image_latest_.find(type);
+    if (previous != image_latest_.end()) {
       image_overwritten_[index].fetch_add(1, std::memory_order_relaxed);
+      image_audit_->record(ImageAudit::Receive, ImageStage::PublishReplaced, previous->second.env);
+    }
     image_latest_[type] = std::move(message);
     image_ready_.notify_one();
   }
@@ -514,7 +713,14 @@ class Receiver : public rclcpp::Node {
       reassembly_ns_by_type_[index].fetch_add(message.reassembly_ns,
                                                std::memory_order_relaxed);
       atomic_max(max_reassembly_ns_by_type_[index], message.reassembly_ns);
-      frame_trace_->record("pc_reassembled", message.env.type, message.env.sequence,
+      if (image_audit_->enabled()) {
+        image_audit_->record(ImageAudit::Receive, ImageStage::ReassemblyStart, message.env,
+                             0, 0, message.first_fragment_ns);
+        image_audit_->record(ImageAudit::Receive, ImageStage::Reassembled, message.env,
+                             message.fragment_count, message.fec_recovered_count);
+      }
+      if (frame_trace_->enabled())
+        frame_trace_->record("pc_reassembled", message.env.type, message.env.sequence,
                            message.env.source_ns, message.payload.size(),
                            message.fragment_count,
                            message.fragment_count - message.fec_recovered_count +
@@ -522,7 +728,8 @@ class Receiver : public rclcpp::Node {
                            0, message.reassembly_ns,
                            "fec_recovered=" +
                                std::to_string(message.fec_recovered_count));
-      record_stream(message);
+      if (!is_stereo_image(message.env.type))
+        record_stream(message);
       enqueue_image(std::move(message));
       return;
     }
@@ -568,6 +775,16 @@ class Receiver : public rclcpp::Node {
           throw std::runtime_error("unexpected time response");
         if (image != is_image(fragment_data.env.type))
           throw std::runtime_error("wrong channel");
+        const Type type = fragment_data.env.type;
+        if (is_stereo_image(type) || type == Type::InfraLeftInfo ||
+            type == Type::InfraRightInfo || type == Type::StereoTf) {
+          if (!stereo_ir_)
+            continue;
+        } else if (stereo_ir_ && (image || type == Type::CameraTf ||
+                                  type == Type::CameraInfo || type == Type::ColorInfo ||
+                                  type == Type::AlignedInfo)) {
+          continue;
+        }
         if (!image && fragment_data.total > kChunkSize)
           throw std::runtime_error("oversized telemetry");
 
@@ -591,7 +808,15 @@ class Receiver : public rclcpp::Node {
           old_.fetch_add(1, std::memory_order_relaxed);
           continue;
         }
-        if (fragment_data.env.sequence <= stream_sequence(fragment_data.env.type)) {
+        if (is_stereo_image(type) ? obsolete_stereo_fragment(fragment_data.env) :
+                                    fragment_data.env.sequence <= stream_sequence(type)) {
+          if (image && image_audit_->enabled()) {
+            const auto now = ImageAudit::now_ns();
+            if (large_.waiting_for(fragment_data, double(now) * 1e-9))
+              image_audit_->record(ImageAudit::Receive, ImageStage::OldMissingFragment,
+                                   fragment_data.env, fragment_data.index,
+                                   fragment_data.parity, now);
+          }
           if (image && fragment_data.parity) {
             late_fec_parity_.fetch_add(1, std::memory_order_relaxed);
             continue;
@@ -633,9 +858,13 @@ class Receiver : public rclcpp::Node {
       auto &assembler = image ? large_ : small_;
       assembler.expire(steady_seconds());
       update_assembler_metrics(assembler, image);
-      if (image)
+      if (image) {
         image_rxq_overflow_.store(overflow, std::memory_order_relaxed);
-      else
+        if (stereo_ir_) {
+          std::lock_guard<std::mutex> lock(image_queue_mutex_);
+          expire_stereo_locked(ImageAudit::now_ns());
+        }
+      } else
         telemetry_rxq_overflow_.store(overflow, std::memory_order_relaxed);
     }
   }
@@ -709,24 +938,40 @@ class Receiver : public rclcpp::Node {
     lower_image_thread_priority();
     while (running_.load(std::memory_order_acquire)) {
       Message message;
+      std::optional<StereoPair> pair;
       {
         std::unique_lock<std::mutex> lock(image_queue_mutex_);
         image_ready_.wait(lock, [this] {
-          return !running_.load(std::memory_order_acquire) || !image_latest_.empty();
+          return !running_.load(std::memory_order_acquire) || stereo_latest_ || !image_latest_.empty();
         });
         if (!running_.load(std::memory_order_acquire))
           break;
-        auto it = image_latest_.upper_bound(last_image_type_);
-        if (it == image_latest_.end())
-          it = image_latest_.begin();
-        last_image_type_ = it->first;
-        message = std::move(it->second);
-        image_latest_.erase(it);
+        if (stereo_latest_) {
+          pair = std::move(stereo_latest_);
+          stereo_latest_.reset();
+        } else {
+          auto it = image_latest_.upper_bound(last_image_type_);
+          if (it == image_latest_.end())
+            it = image_latest_.begin();
+          last_image_type_ = it->first;
+          message = std::move(it->second);
+          image_latest_.erase(it);
+        }
       }
       try {
-        if (message.env.session == session_.load(std::memory_order_acquire))
+        if (pair) {
+          publish_stereo(*pair);
+        } else if (message.env.session == session_.load(std::memory_order_acquire)) {
+          image_audit_->record(ImageAudit::Publish, ImageStage::PublishStart, message.env);
           publish(message);
+        }
       } catch (const std::exception &) {
+        if (pair) {
+          for (const auto &side : *pair)
+            image_audit_->record(ImageAudit::Publish, ImageStage::PublishFailed, side.env);
+        } else {
+          image_audit_->record(ImageAudit::Publish, ImageStage::PublishFailed, message.env);
+        }
         invalid_.fetch_add(1, std::memory_order_relaxed);
       }
     }
@@ -880,7 +1125,14 @@ class Receiver : public rclcpp::Node {
           telemetry_->rx_overflow_enabled() && images_->rx_overflow_enabled() ? "true" : "false");
     value(link, "telemetry_so_rxq_ovfl", std::to_string(telemetry_rxq_overflow_.load()));
     value(link, "image_so_rxq_ovfl", std::to_string(image_rxq_overflow_.load()));
-    for (auto type : {Type::Color, Type::AlignedDepth}) {
+    if (stereo_ir_) {
+      value(link, "stereo_pairs_published", std::to_string(stereo_published_.load()));
+      value(link, "stereo_pairs_unmatched", std::to_string(stereo_unmatched_.load()));
+      value(link, "stereo_pairs_overwritten", std::to_string(stereo_replaced_.load()));
+    }
+    const auto image_types = stereo_ir_ ? std::array<Type, 2>{Type::InfraLeft, Type::InfraRight} :
+                                          std::array<Type, 2>{Type::Color, Type::AlignedDepth};
+    for (auto type : image_types) {
       const auto index = static_cast<uint8_t>(type);
       const std::string name = type_name(type);
       value(link, name + "_expired", std::to_string(expired_by_type_[index].load()));
@@ -974,8 +1226,12 @@ public:
     camera_source_time_ = camera_policy == "source";
     if (!source_time_ || !camera_source_time_)
       throw std::runtime_error("time sync requires source timestamp policies");
+    stereo_ir_ = declare_parameter<bool>("stereo_ir", false);
     reply_time_probes_ = declare_parameter<bool>("reply_time_probes", true);
     frame_trace_.reset(new FrameTrace(declare_parameter<std::string>("image_trace_file", "")));
+    image_audit_ = std::make_unique<ImageAudit>(
+        declare_parameter<std::string>("image_audit_file", ImageAudit::default_path()),
+        std::initializer_list<ImageAudit::Lane>{ImageAudit::Receive, ImageAudit::Publish});
     peer_ = address(sender, 0);
     telemetry_.reset(new Socket(bind, tp));
     images_.reset(new Socket(bind, ip));
@@ -1023,20 +1279,29 @@ public:
     handle_ = create_publisher<geometry_msgs::msg::Twist>(prefix_ + "/handle_state", sensor);
     ultrasound_ =
         create_publisher<std_msgs::msg::Float64>(prefix_ + "/ultrasound_distance", sensor);
-    depth_ = create_publisher<sensor_msgs::msg::Image>(prefix_ + "/camera/depth/image_rect_raw",
-                                                       image_qos);
-    calibration_ = create_publisher<sensor_msgs::msg::CameraInfo>(
-        prefix_ + "/camera/depth/camera_info", reliable);
-    color_ = create_publisher<sensor_msgs::msg::Image>(
-        prefix_ + "/camera/color/image_raw", rgbd_image_qos);
-    color_calibration_ = create_publisher<sensor_msgs::msg::CameraInfo>(
-        prefix_ + "/camera/color/camera_info", reliable);
-    aligned_depth_ = create_publisher<sensor_msgs::msg::Image>(
-        prefix_ + "/camera/aligned_depth_to_color/image_raw",
-        rgbd_image_qos);
-    aligned_calibration_ = create_publisher<sensor_msgs::msg::CameraInfo>(
-        prefix_ + "/camera/aligned_depth_to_color/camera_info", reliable);
-    scale_ = create_publisher<std_msgs::msg::Float64>(prefix_ + "/camera/depth/scale_m", reliable);
+    if (stereo_ir_) {
+      for (size_t side = 0; side < infrared_.size(); ++side) {
+        const auto topic = prefix_ + "/camera/infra" + std::to_string(side + 1);
+        infrared_[side] = create_publisher<sensor_msgs::msg::Image>(topic + "/image_rect_raw", image_qos);
+        infrared_calibration_[side] = create_publisher<sensor_msgs::msg::CameraInfo>(
+            topic + "/camera_info", reliable);
+      }
+    } else {
+      depth_ = create_publisher<sensor_msgs::msg::Image>(prefix_ + "/camera/depth/image_rect_raw",
+                                                         image_qos);
+      calibration_ = create_publisher<sensor_msgs::msg::CameraInfo>(
+          prefix_ + "/camera/depth/camera_info", reliable);
+      color_ = create_publisher<sensor_msgs::msg::Image>(
+          prefix_ + "/camera/color/image_raw", rgbd_image_qos);
+      color_calibration_ = create_publisher<sensor_msgs::msg::CameraInfo>(
+          prefix_ + "/camera/color/camera_info", reliable);
+      aligned_depth_ = create_publisher<sensor_msgs::msg::Image>(
+          prefix_ + "/camera/aligned_depth_to_color/image_raw",
+          rgbd_image_qos);
+      aligned_calibration_ = create_publisher<sensor_msgs::msg::CameraInfo>(
+          prefix_ + "/camera/aligned_depth_to_color/camera_info", reliable);
+      scale_ = create_publisher<std_msgs::msg::Float64>(prefix_ + "/camera/depth/scale_m", reliable);
+    }
     for (auto name : status_names)
       statuses_.push_back(create_publisher<std_msgs::msg::Bool>(
           prefix_ + "/sensor_status/" + name + "_isalive", reliable));

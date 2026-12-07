@@ -1,0 +1,16 @@
+[Unit]
+Description=Lite3 D435i stereo infrared camera
+Conflicts=realsense_ros2.service
+After=realsense_ros2.service
+
+[Service]
+Type=simple
+User=ysc
+WorkingDirectory=/home/ysc
+ExecStartPre=/usr/local/sbin/lite3-camera-mode wait-release
+ExecStart=/usr/local/sbin/lite3-camera-mode run-stereo
+ExecStartPost=/usr/local/sbin/lite3-camera-mode probe stereo-ir
+TimeoutStartSec=55s
+TimeoutStopSec=15s
+KillMode=control-group
+KillSignal=SIGINT

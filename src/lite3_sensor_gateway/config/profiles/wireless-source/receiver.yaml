@@ -18,6 +18,5 @@ lite3_gateway_receiver:
     stale_timeout: 2.5
     clock_holdover_seconds: 5.0
     require_peer_clock_for_publish: false
-    # Records complete and expired reassembly, missing fragment indices, and
-    # first-to-last fragment time for correlation with the dog trace.
-    image_trace_file: "/tmp/lite3-receiver-frame-trace.csv"
+    # Set a path for a bounded diagnostic run. Keep steady-state logging off.
+    image_trace_file: ""

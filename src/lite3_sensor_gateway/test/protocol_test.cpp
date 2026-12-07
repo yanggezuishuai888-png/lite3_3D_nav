@@ -31,14 +31,15 @@ int main() {
           packets[0][4] == 2 && packets[0][8] == 1 && packets[0][15] == 8);
     Reassembler a;
     Message m;
-    check(!a.accept(parse_fragment(packets.back()), 0, m));
-    check(!a.accept(parse_fragment(packets.back()), 0, m));
+    check(!a.accept(parse_fragment(packets.back()), 1, m));
+    check(!a.accept(parse_fragment(packets.back()), 1, m));
     check(a.duplicates == 1);
     bool complete = false;
     for (size_t i = 0; i + 1 < packets.size(); ++i)
-      complete = a.accept(parse_fragment(packets[i]), 0.01, m);
+      complete = a.accept(parse_fragment(packets[i]), 1.125, m);
     check(complete && m.payload == b && m.env.raw_source_ns == 456 && a.allocated() == 0 &&
-          m.fragment_count == packets.size() && m.reassembly_ns == 10000000);
+          m.fragment_count == packets.size() && m.reassembly_ns == 125000000 &&
+          m.first_fragment_ns == 1000000000);
     auto bad = packets;
     bad[1].back() ^= 1;
     rejects([&] {
@@ -52,12 +53,19 @@ int main() {
     huge[48] = 0xff;
     rejects([&] { parse_fragment(huge); });
     check(!a.accept(parse_fragment(packets[0]), 2, m));
+    auto missing = parse_fragment(packets[1]);
+    check(a.waiting_for(missing, 2.125));
+    check(!a.waiting_for(parse_fragment(packets[0]), 2.125));
+    check(!a.waiting_for(missing, 2.5));
+    ++missing.env.session;
+    check(!a.waiting_for(missing, 2.125));
     a.expire(3);
+    check(!a.waiting_for(parse_fragment(packets[1]), 3));
     check(a.expired == 1 && a.allocated() == 0);
     auto incomplete = a.take_incomplete();
     check(incomplete.size() == 1 && !incomplete[0].evicted &&
           incomplete[0].fragment_count == packets.size() &&
-          incomplete[0].received_count == 1 &&
+          incomplete[0].received_count == 1 && incomplete[0].first_fragment_ns == 2000000000 &&
           incomplete[0].missing_indices.size() + 1 == packets.size() &&
           incomplete[0].missing_indices.front() == 1);
     for (int i = 0; i < 6; ++i) {
@@ -87,6 +95,11 @@ int main() {
     check(complete && m.payload == b && m.fragment_count == packets.size() &&
           m.fec_packet_count == 1 && m.fec_received_count == 1 &&
           m.fec_recovered_count == 1);
+
+    // A parity datagram is interleaved before the second data block.
+    const auto multi_block = fragment(e, Bytes(kChunkSize * 11, 7), true);
+    check(wire_fragment_index(multi_block[10]) == 11);
+    check(wire_fragment_index(multi_block[11]) == 10);
 
     // Two losses in the same block exceed XOR-10 capability and remain diagnosable.
     Reassembler fec_failure;

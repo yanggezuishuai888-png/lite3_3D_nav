@@ -1,0 +1,13 @@
+lite3_gateway_receiver:
+  ros__parameters:
+    bind_ip: "192.168.50.1"
+    sender_ip: "192.168.50.2"
+    telemetry_port: 45001
+    image_port: 45003
+    stereo_ir: true
+    output_prefix: /lite3
+    timestamp_policy: source
+    camera_timestamp_policy: source
+    image_qos_depth: 4
+    image_qos_reliable: false
+    require_peer_clock_for_publish: false

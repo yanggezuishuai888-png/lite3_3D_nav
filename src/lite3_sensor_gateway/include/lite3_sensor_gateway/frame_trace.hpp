@@ -27,6 +27,7 @@ public:
   }
   FrameTrace(const FrameTrace &) = delete;
   FrameTrace &operator=(const FrameTrace &) = delete;
+  bool enabled() const { return file_ != nullptr; }
   void record(const char *stage, Type type, uint64_t sequence, uint64_t stamp, size_t bytes,
               uint32_t fragments = 0, uint32_t received = 0, uint32_t missing = 0,
               uint64_t age_ns = 0, const std::string &detail = "") {

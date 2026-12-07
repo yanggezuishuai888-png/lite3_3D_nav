@@ -1,5 +1,6 @@
 #include "lite3_sensor_gateway/codecs.hpp"
 #include "lite3_sensor_gateway/frame_trace.hpp"
+#include "lite3_sensor_gateway/image_audit.hpp"
 #include "lite3_sensor_gateway/net.hpp"
 #include "lite3_sensor_gateway/time_sync.hpp"
 #include <algorithm>
@@ -10,7 +11,9 @@
 #include <cstdio>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <poll.h>
 #include <random>
 #include <rclcpp/rclcpp.hpp>
@@ -19,6 +22,7 @@
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <thread>
+#include <time.h>
 using namespace lite3_gateway;
 
 /*
@@ -31,6 +35,11 @@ const char *status_names[] = {"imu", "odom", "odom2", "joint", "ultrasound", "re
 struct Job {
   Envelope env;
   std::function<Bytes()> encode;
+};
+using ImagePair = std::array<Job, 2>;
+struct EncodedImage {
+  Envelope env;
+  Bytes data;
 };
 struct RateLimiter {
   double tokens = 2.0, last = steady_seconds();
@@ -53,36 +62,31 @@ class Channel {
   std::string error_;
   std::mutex mutex_;
   std::condition_variable ready_;
+  // Only shutdown interrupts pacing. Queue activity must not acquire this lock.
+  std::mutex pacing_mutex_;
+  std::condition_variable pacing_ready_;
   std::map<Type, std::deque<Job>> pending_;
-  std::array<size_t, 24> queue_limits_{};
+  std::array<size_t, kTypeSlots> queue_limits_{};
   std::atomic<bool> running_{true};
   std::thread thread_;
   std::map<Type, uint64_t> sequences_;
+  uint64_t stereo_pair_sequence_ = 0;
   FrameTrace *trace_;
-  std::array<std::atomic<uint64_t>, 24> received_by_type_{}, sent_by_type_{},
+  ImageAudit *audit_;
+  std::array<std::atomic<uint64_t>, kTypeSlots> received_by_type_{}, sent_by_type_{},
       overwritten_by_type_{}, dropped_by_type_{}, failed_by_type_{};
-  std::array<std::atomic<uint64_t>, 24> encoded_bytes_by_type_{},
+  std::array<std::atomic<uint64_t>, kTypeSlots> encoded_bytes_by_type_{},
       fragments_by_type_{}, fec_packets_by_type_{}, udp_packets_by_type_{},
       send_syscall_errors_by_type_{};
   Type last_type_ = Type::Heartbeat;
-  void run() {
-    while (running_) {
-      Job job;
-      {
-        std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait(lock, [this] { return !running_ || !pending_.empty(); });
-        if (!running_)
-          break;
-        auto it = pending_.upper_bound(last_type_);
-        if (it == pending_.end())
-          it = pending_.begin();
-        last_type_ = it->first;
-        job = std::move(it->second.front());
-        it->second.pop_front();
-        if (it->second.empty())
-          pending_.erase(it);
-      }
-      try {
+  using EncodedPair = std::array<EncodedImage, 2>;
+  std::optional<ImagePair> pending_pair_;
+  std::optional<EncodedPair> encoded_pair_;
+  std::thread encoder_;
+
+  EncodedImage encode_job(Job job, ImageAudit::Lane lane) {
+        if (audit_)
+          audit_->record(lane, ImageStage::EncodeStart, job.env);
         auto data = job.encode();
         if (compress_ && is_depth(job.env.type)) {
           auto compressed = compress_payload(data);
@@ -94,8 +98,18 @@ class Channel {
         if (trace_ && is_image(job.env.type))
           trace_->record("sender_encoded", job.env.type, job.env.sequence,
                          job.env.source_ns, data.size());
-        job.env.sent_ns = system_ns();
-        auto packets = fragment(job.env, data, fec_ && is_image(job.env.type));
+        if (audit_)
+          audit_->record(lane, ImageStage::Encoded, job.env, data.size());
+        return {job.env, std::move(data)};
+  }
+  static std::optional<uint64_t> thread_cpu_ns() {
+    timespec clock{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &clock) != 0)
+      return std::nullopt;
+    return uint64_t(clock.tv_sec) * 1000000000ULL + uint64_t(clock.tv_nsec);
+  }
+  bool send_frame(const EncodedImage &job, const std::vector<Bytes> &packets) {
+        const auto &data = job.data;
         const auto type_index = static_cast<uint8_t>(job.env.type);
         const auto data_fragments = (data.size() + kChunkSize - 1) / kChunkSize;
         const auto fec_packets = packets.size() - data_fragments;
@@ -106,12 +120,22 @@ class Channel {
           trace_->record("sender_fragmented", job.env.type, job.env.sequence,
                          job.env.source_ns, data.size(), data_fragments,
                          packets.size(), fec_packets, 0, fec_ ? "xor10" : "none");
-        auto deadline = std::chrono::steady_clock::now();
+        const auto started = std::chrono::steady_clock::now();
+        auto deadline = started;
+        const bool measure_pacing = audit_ && bytes_per_second_ > 0;
+        const auto cpu_started = measure_pacing ? thread_cpu_ns() : std::nullopt;
+        auto max_wait_late = std::chrono::nanoseconds::zero();
         const size_t burst_bytes = bytes_per_second_ > 0
                                        ? std::clamp<size_t>(bytes_per_second_ * 0.002,
                                                             kDatagramSize, 64 * 1024)
                                        : 0;
+        if (audit_)
+          audit_->record(ImageAudit::Send, ImageStage::SendStart, job.env,
+                         packets.size(), data_fragments);
         size_t bytes_since_pause = 0;
+        size_t submitted = 0;
+        uint64_t retries = 0;
+        int last_errno = 0;
         bool complete = true;
         for (const auto &packet : packets) {
           if (!running_) {
@@ -123,16 +147,22 @@ class Channel {
           for (int attempt = 0; attempt < 50 && running_; ++attempt) {
             if (socket_.send(packet, destination_)) {
               delivered = true;
+              ++submitted;
               ++udp_packets_by_type_[type_index];
               break;
             }
             send_error = errno;
+            last_errno = send_error;
+            ++retries;
             ++send_syscall_errors_by_type_[type_index];
             if (send_error != EAGAIN && send_error != EWOULDBLOCK)
               break;
             std::this_thread::sleep_for(std::chrono::microseconds(100));
           }
           if (!delivered) {
+            if (audit_)
+              audit_->record(ImageAudit::Send, ImageStage::SendFailed, job.env,
+                             send_error, wire_fragment_index(packet));
             ++errors;
             ++failed_by_type_[static_cast<uint8_t>(job.env.type)];
             std::lock_guard<std::mutex> lock(mutex_);
@@ -140,17 +170,51 @@ class Channel {
             complete = false;
             break;
           }
+          const auto pacing_interval = bytes_per_second_ > 0
+              ? std::chrono::nanoseconds(static_cast<int64_t>(
+                    packet.size() * 1e9 / bytes_per_second_))
+              : std::chrono::nanoseconds::zero();
+          if (audit_ && submitted == packets.size()) {
+            const auto finished = std::chrono::steady_clock::now();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                finished - started);
+            const auto budget = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                deadline - started) + pacing_interval;
+            const auto finished_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                finished.time_since_epoch()).count();
+            audit_->record(ImageAudit::Send, ImageStage::Sent, job.env,
+                           submitted, packets.size(), finished_ns);
+            if (measure_pacing && elapsed - budget > std::chrono::milliseconds(10)) {
+              const auto cpu_finished = thread_cpu_ns();
+              const auto cpu = cpu_started && cpu_finished
+                  ? *cpu_finished - *cpu_started : std::numeric_limits<uint64_t>::max();
+              audit_->record(ImageAudit::Send, ImageStage::SendOverBudget, job.env,
+                             elapsed.count(), budget.count(), finished_ns);
+              audit_->record(ImageAudit::Send, ImageStage::SendOverBudgetTiming, job.env,
+                             max_wait_late.count(), cpu, finished_ns);
+            }
+          }
           if (bytes_per_second_ > 0) {
-            deadline += std::chrono::nanoseconds(
-                static_cast<int64_t>(packet.size() * 1e9 / bytes_per_second_));
+            deadline += pacing_interval;
             bytes_since_pause += packet.size();
             if (bytes_since_pause >= burst_bytes) {
-              std::unique_lock<std::mutex> lock(mutex_);
-              ready_.wait_until(lock, deadline, [this] { return !running_; });
+              std::unique_lock<std::mutex> lock(pacing_mutex_);
+              const bool before_deadline =
+                  measure_pacing && std::chrono::steady_clock::now() < deadline;
+              const bool stopped =
+                  pacing_ready_.wait_until(lock, deadline, [this] { return !running_; });
+              if (before_deadline && !stopped) {
+                const auto late = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - deadline);
+                max_wait_late = std::max(max_wait_late, late);
+              }
               bytes_since_pause = 0;
             }
           }
         }
+        if (audit_ && retries)
+          audit_->record(ImageAudit::Send, ImageStage::SendRetries, job.env,
+                         retries, last_errno);
         if (complete) {
           if (trace_ && is_image(job.env.type))
             trace_->record("sender_udp_sent", job.env.type, job.env.sequence,
@@ -162,25 +226,133 @@ class Channel {
           trace_->record("sender_send_failed", job.env.type, job.env.sequence,
                          job.env.source_ns, data.size());
         }
+        return complete;
+  }
+  void report_failure(const Envelope &env, const std::exception &e,
+                      ImageAudit::Lane lane, ImageStage stage) {
+    if (audit_)
+      audit_->record(lane, stage, env);
+    ++errors;
+    ++failed_by_type_[static_cast<uint8_t>(env.type)];
+    if (trace_ && is_image(env.type))
+      trace_->record("sender_encode_failed", env.type, env.sequence, env.source_ns, 0);
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = e.what();
+  }
+  void record_pair_overwrite(const Envelope &env, ImageAudit::Lane lane) {
+    if (audit_)
+      audit_->record(lane, ImageStage::QueueReplaced, env);
+    ++overwritten;
+    ++overwritten_by_type_[static_cast<uint8_t>(env.type)];
+    if (trace_)
+      trace_->record("sender_overwritten", env.type, env.sequence, env.source_ns, 0);
+  }
+  void encode_pairs() {
+    while (running_) {
+      ImagePair pair;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ready_.wait(lock, [this] { return !running_ || pending_pair_.has_value(); });
+        if (!running_)
+          break;
+        pair = std::move(*pending_pair_);
+        pending_pair_.reset();
+      }
+      Envelope active = pair[0].env;
+      try {
+        auto depth = encode_job(std::move(pair[0]), ImageAudit::Encode);
+        active = pair[1].env;
+        auto color = encode_job(std::move(pair[1]), ImageAudit::Encode);
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (encoded_pair_) {
+            ++ready_pair_overwritten;
+            for (const auto &frame : *encoded_pair_)
+              record_pair_overwrite(frame.env, ImageAudit::Encode);
+          }
+          encoded_pair_ = EncodedPair{std::move(depth), std::move(color)};
+        }
+        ready_.notify_all();
       } catch (const std::exception &e) {
-        ++errors;
-        ++failed_by_type_[static_cast<uint8_t>(job.env.type)];
-        if (trace_ && is_image(job.env.type))
-          trace_->record("sender_encode_failed", job.env.type, job.env.sequence,
-                         job.env.source_ns, 0);
-        std::lock_guard<std::mutex> lock(mutex_);
-        error_ = e.what();
+        ++pair_encode_failed;
+        report_failure(active, e, ImageAudit::Encode, ImageStage::EncodeFailed);
+      }
+    }
+  }
+  void run() {
+    while (running_) {
+      Job job;
+      std::optional<EncodedPair> pair;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ready_.wait(lock, [this] { return !running_ || encoded_pair_ || !pending_.empty(); });
+        if (!running_)
+          break;
+        if (encoded_pair_) {
+          pair = std::move(encoded_pair_);
+          encoded_pair_.reset();
+        } else {
+          auto it = pending_.upper_bound(last_type_);
+          if (it == pending_.end())
+            it = pending_.begin();
+          last_type_ = it->first;
+          job = std::move(it->second.front());
+          it->second.pop_front();
+          if (it->second.empty())
+            pending_.erase(it);
+        }
+      }
+      if (pair) {
+        auto &depth = (*pair)[0];
+        auto &color = (*pair)[1];
+        Envelope active = depth.env;
+        try {
+          depth.env.sent_ns = color.env.sent_ns = system_ns();
+          if (audit_)
+            audit_->record(ImageAudit::Send, ImageStage::FragmentStart, depth.env);
+          auto depth_packets = fragment(depth.env, depth.data, fec_);
+          active = color.env;
+          if (audit_)
+            audit_->record(ImageAudit::Send, ImageStage::FragmentStart, color.env);
+          auto color_packets = fragment(color.env, color.data, fec_);
+          if (!send_frame(depth, depth_packets)) {
+            ++pair_send_failed;
+            if (audit_)
+              audit_->record(ImageAudit::Send, ImageStage::PairAborted, color.env);
+          } else if (!send_frame(color, color_packets)) {
+            ++pair_send_failed;
+            ++pair_partially_sent;
+          } else {
+            ++pair_sent;
+          }
+        } catch (const std::exception &e) {
+          ++pair_send_failed;
+          report_failure(active, e, ImageAudit::Send, ImageStage::PairAborted);
+        }
+      } else {
+        const auto env = job.env;
+        try {
+          auto frame = encode_job(std::move(job), ImageAudit::Send);
+          frame.env.sent_ns = system_ns();
+          auto packets = fragment(frame.env, frame.data, fec_ && is_image(frame.env.type));
+          send_frame(frame, packets);
+        } catch (const std::exception &e) {
+          report_failure(env, e, ImageAudit::Send, ImageStage::PairAborted);
+        }
       }
     }
   }
 
 public:
   std::atomic<uint64_t> overwritten{0}, dropped{0}, sent{0}, errors{0};
+  std::atomic<uint64_t> raw_pair_overwritten{0}, ready_pair_overwritten{0},
+      pair_encode_failed{0}, pair_send_failed{0}, pair_partially_sent{0}, pair_sent{0};
   Channel(const std::string &bind, const std::string &peer, int port, bool compress, bool fec,
           double mbps,
-          FrameTrace *trace = nullptr, size_t imu_fifo_depth = 1, size_t odom_fifo_depth = 1)
+          FrameTrace *trace = nullptr, size_t imu_fifo_depth = 1, size_t odom_fifo_depth = 1,
+          bool pair_pipeline = false, ImageAudit *audit = nullptr)
       : socket_(bind, 0), destination_(address(peer, port)), compress_(compress),
-        fec_(fec), bytes_per_second_(mbps * 1e6 / 8), trace_(trace) {
+        fec_(fec), bytes_per_second_(mbps * 1e6 / 8), trace_(trace), audit_(audit) {
     queue_limits_.fill(1);
     queue_limits_[static_cast<uint8_t>(Type::Imu)] = imu_fifo_depth;
     queue_limits_[static_cast<uint8_t>(Type::Odom)] = odom_fifo_depth;
@@ -191,15 +363,30 @@ public:
       for (auto &count : *counts)
         count.store(0);
     thread_ = std::thread([this] { run(); });
+    if (pair_pipeline) {
+      try {
+        encoder_ = std::thread([this] { encode_pairs(); });
+      } catch (...) {
+        stop();
+        throw;
+      }
+    }
   }
-  ~Channel() {
+  ~Channel() { stop(); }
+private:
+  void stop() {
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      // Synchronize the shared stop predicate with both condition variables.
+      std::scoped_lock lock(mutex_, pacing_mutex_);
       running_ = false;
     }
     ready_.notify_all();
+    pacing_ready_.notify_one();
+    if (encoder_.joinable())
+      encoder_.join();
     thread_.join();
   }
+public:
   std::string last_error() {
     std::lock_guard<std::mutex> lock(mutex_);
     return error_;
@@ -232,6 +419,26 @@ public:
   uint64_t send_syscall_errors_for(Type type) const {
     return send_syscall_errors_by_type_[static_cast<uint8_t>(type)].load();
   }
+  void put_pair(ImagePair pair) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const uint64_t stereo_sequence =
+          is_stereo_image(pair.front().env.type) ? ++stereo_pair_sequence_ : 0;
+      for (auto &job : pair) {
+        ++received_by_type_[static_cast<uint8_t>(job.env.type)];
+        job.env.sequence = stereo_sequence ? stereo_sequence : ++sequences_[job.env.type];
+        if (audit_)
+          audit_->record(ImageAudit::Input, ImageStage::Queued, job.env);
+      }
+      if (pending_pair_) {
+        ++raw_pair_overwritten;
+        for (const auto &job : *pending_pair_)
+          record_pair_overwrite(job.env, ImageAudit::Input);
+      }
+      pending_pair_ = std::move(pair);
+    }
+    ready_.notify_all();
+  }
   void put(Job job) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto index = static_cast<uint8_t>(job.env.type);
@@ -239,6 +446,8 @@ public:
     // Assign the input sequence before any queue policy is applied. A FIFO overflow or
     // latest replacement is therefore visible both in Sender counters and as a PC gap.
     job.env.sequence = ++sequences_[job.env.type];
+    if (audit_)
+      audit_->record(ImageAudit::Input, ImageStage::Queued, job.env);
     auto &queue = pending_[job.env.type];
     const auto limit = queue_limits_[index];
     if (limit == 1 && !queue.empty()) {
@@ -273,6 +482,20 @@ class Sender : public rclcpp::Node {
   int imu_fifo_depth_ = 512;
   int odom_fifo_depth_ = 128;
   int color_jpeg_quality_ = 0;
+  bool rgbd_pair_pipeline_ = false;
+  bool stereo_ir_ = false;
+  int infra_jpeg_quality_ = 90;
+  std::array<std::atomic<uint64_t>, 2> infra_received_{};
+  std::array<sensor_msgs::msg::CameraInfo::ConstSharedPtr, 2> infra_calibration_;
+  bool rgbd_frame_rate_limit_ = true;
+  struct PartialPair {
+    sensor_msgs::msg::Image::ConstSharedPtr first, second;
+    double first_arrival;
+  };
+  // Accessed only by callbacks in the mutually exclusive image group.
+  std::map<uint64_t, PartialPair> partial_pairs_;
+  uint64_t last_pair_stamp_ = 0;
+  std::atomic<uint64_t> pairs_admitted_{0}, pair_unmatched_{0}, pair_late_{0};
   uint64_t camera_max_age_ns_ = 250000000ULL;
   std::atomic<uint64_t> color_received_{0}, aligned_received_{0};
   std::atomic<bool> image_time_ready_{false};
@@ -298,6 +521,7 @@ class Sender : public rclcpp::Node {
   sensor_msgs::msg::CameraInfo::ConstSharedPtr calibration_, color_calibration_, aligned_calibration_;
   std::map<std::string, geometry_msgs::msg::TransformStamped> camera_transforms_;
   std::unique_ptr<FrameTrace> frame_trace_;
+  std::unique_ptr<ImageAudit> image_audit_;
   std::unique_ptr<Channel> telemetry_, images_;
   ClockDomain clock_parameter(const char *name, int value) {
     int v = declare_parameter<int>(name, value);
@@ -315,6 +539,90 @@ class Sender : public rclcpp::Node {
     e.clock = clock;
     e.flags = flags;
     (is_image(type) ? images_ : telemetry_)->put(Job{e, std::move(fn)});
+  }
+  void record_camera(ImageStage stage, Type type, uint64_t stamp,
+                     uint64_t value = 0, uint64_t detail = 0) {
+    if (image_audit_->enabled()) {
+      Envelope env;
+      env.session = session_;
+      env.type = type;
+      env.source_ns = stamp;
+      image_audit_->record(ImageAudit::Input, stage, env, value, detail);
+    }
+  }
+  void submit_image_pair(Type type, sensor_msgs::msg::Image::ConstSharedPtr image) {
+    // RGB-D keeps depth first on the wire. Stereo sends IR1 first.
+    const Type first_type = stereo_ir_ ? Type::InfraLeft : Type::AlignedDepth;
+    const Type second_type = stereo_ir_ ? Type::InfraRight : Type::Color;
+    const auto stamp = stamp_ns(image->header.stamp);
+    if (stamp <= last_pair_stamp_) {
+      ++pair_late_;
+      record_camera(ImageStage::PairLate, type, stamp);
+      return;
+    }
+    const auto now = steady_seconds();
+    for (auto it = partial_pairs_.begin(); it != partial_pairs_.end();) {
+      if (now - it->second.first_arrival > 0.1) {
+        record_camera(ImageStage::PairUnmatched,
+                      it->second.first ? first_type : second_type, it->first);
+        it = partial_pairs_.erase(it);
+        ++pair_unmatched_;
+      } else {
+        ++it;
+      }
+    }
+    auto it = partial_pairs_.find(stamp);
+    if (it == partial_pairs_.end()) {
+      if (partial_pairs_.size() == 4) {
+        ++pair_unmatched_;
+        if (stamp < partial_pairs_.begin()->first) {
+          record_camera(ImageStage::PairUnmatched, type, stamp);
+          return;
+        }
+        const auto &oldest = *partial_pairs_.begin();
+        record_camera(ImageStage::PairUnmatched,
+                      oldest.second.first ? first_type : second_type, oldest.first);
+        partial_pairs_.erase(partial_pairs_.begin());
+      }
+      it = partial_pairs_.emplace(stamp, PartialPair{nullptr, nullptr, now}).first;
+    }
+    auto &slot = it->second;
+    (type == first_type ? slot.first : slot.second) = std::move(image);
+    if (!slot.first || !slot.second)
+      return;
+    auto first = std::move(slot.first);
+    auto second = std::move(slot.second);
+    partial_pairs_.erase(it);
+    last_pair_stamp_ = stamp;
+    const auto older_end = partial_pairs_.lower_bound(stamp);
+    pair_unmatched_ += std::distance(partial_pairs_.begin(), older_end);
+    if (image_audit_->enabled())
+      for (auto older = partial_pairs_.begin(); older != older_end; ++older)
+        record_camera(ImageStage::PairUnmatched,
+                      older->second.first ? first_type : second_type, older->first);
+    partial_pairs_.erase(partial_pairs_.begin(), older_end);
+    Envelope first_env;
+    first_env.type = first_type;
+    first_env.session = session_;
+    first_env.source_ns = stamp;
+    first_env.clock = camera_clock_;
+    Envelope second_env = first_env;
+    second_env.type = second_type;
+    if (stereo_ir_) {
+      const int quality = infra_jpeg_quality_;
+      first_env.flags = second_env.flags = 2;
+      images_->put_pair({Job{first_env, [first, quality] { return encode_mono_jpeg(*first, quality); }},
+                         Job{second_env, [second, quality] { return encode_mono_jpeg(*second, quality); }}});
+    } else {
+      const auto quality = color_jpeg_quality_;
+      const auto scale = depth_scale_;
+      second_env.flags = quality ? 2 : 0;
+      images_->put_pair({Job{first_env, [first, scale] { return encode_depth(*first, scale); }},
+                         Job{second_env, [second, quality] {
+                           return quality ? encode_color_jpeg(*second, quality) : encode_color(*second);
+                         }}});
+    }
+    ++pairs_admitted_;
   }
   bool source_time_ready() {
     return !clock_step_latched_ &&
@@ -471,14 +779,19 @@ class Sender : public rclcpp::Node {
       status.probe_responses_ignored = probe_responses_ignored_.load();
       queue(Type::ClockStatus, wall, ClockDomain::System,
             [status] { return encode_clock_status(status); });
-      if (camera_transforms_.size() == kCameraInternalTfCount) {
+      if (camera_transforms_.size() == (stereo_ir_ ? kStereoInternalTfCount : kCameraInternalTfCount)) {
         tf2_msgs::msg::TFMessage transforms;
         for (const auto &entry : camera_transforms_)
           transforms.transforms.push_back(entry.second);
-        queue(Type::CameraTf, 0, ClockDomain::Unknown,
-              [transforms] { return encode_camera_tf(transforms); });
+        queue(stereo_ir_ ? Type::StereoTf : Type::CameraTf, 0, ClockDomain::Unknown,
+              [transforms, stereo = stereo_ir_] { return encode_camera_tf(transforms, stereo); });
       }
       if (status.qualified) {
+        for (size_t side = 0; side < infra_calibration_.size(); ++side) {
+          if (auto info = infra_calibration_[side])
+            queue(side == 0 ? Type::InfraLeftInfo : Type::InfraRightInfo,
+                  stamp_ns(info->header.stamp), ClockDomain::System, [info] { return encode(*info); });
+        }
         if (calibration_) {
           auto m = calibration_;
           queue(Type::CameraInfo, stamp_ns(m->header.stamp), ClockDomain::System,
@@ -525,6 +838,20 @@ class Sender : public rclcpp::Node {
           images_->fec_packets_for(Type::AlignedDepth),
           images_->udp_packets_for(Type::AlignedDepth),
           images_->send_syscall_errors_for(Type::AlignedDepth));
+      if (rgbd_pair_pipeline_ || stereo_ir_)
+        RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000,
+            "%s pairs admitted/sent/unmatched/late/raw_overwrite/ready_overwrite/encode_fail/send_fail/partial=%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu",
+            stereo_ir_ ? "Stereo IR" : "RGB-D", pairs_admitted_.load(),
+            images_->pair_sent.load(), pair_unmatched_.load(),
+            pair_late_.load(), images_->raw_pair_overwritten.load(),
+            images_->ready_pair_overwritten.load(), images_->pair_encode_failed.load(),
+            images_->pair_send_failed.load(), images_->pair_partially_sent.load());
+      if (stereo_ir_)
+        RCLCPP_INFO(get_logger(),
+            "Stereo IR left/right rx=%lu/%lu encoded_bytes=%lu/%lu fragments=%lu/%lu",
+            infra_received_[0].load(), infra_received_[1].load(),
+            images_->encoded_bytes_for(Type::InfraLeft), images_->encoded_bytes_for(Type::InfraRight),
+            images_->fragments_for(Type::InfraLeft), images_->fragments_for(Type::InfraRight));
       last_report_ = t;
     }
   }
@@ -566,6 +893,20 @@ public:
     const double mbps = declare_parameter<double>("image_max_mbps", 30.0);
     depth_rate_ = declare_parameter<double>("depth_max_hz", 15.0);
     color_rate_ = declare_parameter<double>("color_max_hz", 15.0);
+    rgbd_frame_rate_limit_ = declare_parameter<bool>("rgbd_frame_rate_limit", true);
+    rgbd_pair_pipeline_ = declare_parameter<bool>("rgbd_pair_pipeline", false);
+    const bool enable_depth = declare_parameter<bool>("enable_depth", true);
+    const bool enable_color = declare_parameter<bool>("enable_color", false);
+    const bool enable_aligned_depth = declare_parameter<bool>("enable_aligned_depth", false);
+    if (rgbd_pair_pipeline_ && (enable_depth || !enable_color || !enable_aligned_depth ||
+                                rgbd_frame_rate_limit_))
+      throw std::runtime_error("RGB-D pair pipeline requires RGB and aligned depth only, without RGB-D frame rate limiting");
+    stereo_ir_ = declare_parameter<bool>("stereo_ir", false);
+    infra_jpeg_quality_ = declare_parameter<int>("infra_jpeg_quality", 90);
+    if (stereo_ir_ && (enable_depth || enable_color || enable_aligned_depth || rgbd_pair_pipeline_))
+      throw std::runtime_error("stereo_ir requires RGB-D streams and pairing disabled");
+    if (infra_jpeg_quality_ < 1 || infra_jpeg_quality_ > 100)
+      throw std::runtime_error("infra_jpeg_quality must be 1..100");
     color_jpeg_quality_ = declare_parameter<int>("color_jpeg_quality", 0);
     const int camera_max_age_ms = declare_parameter<int>("camera_max_age_ms", 250);
     image_qos_depth_ = declare_parameter<int>("image_qos_depth", 1);
@@ -598,6 +939,9 @@ public:
     if (!session_)
       session_ = 1;
     frame_trace_.reset(new FrameTrace(declare_parameter<std::string>("image_trace_file", "")));
+    image_audit_ = std::make_unique<ImageAudit>(
+        declare_parameter<std::string>("image_audit_file", ImageAudit::default_path()),
+        std::initializer_list<ImageAudit::Lane>{ImageAudit::Input, ImageAudit::Encode, ImageAudit::Send});
     telemetry_.reset(new Channel(bind, peer, tp, false, false, 0, nullptr,
                                  static_cast<size_t>(imu_fifo_depth_),
                                  static_cast<size_t>(odom_fifo_depth_)));
@@ -606,13 +950,14 @@ public:
     images_.reset(new Channel(bind, peer, ip,
                               declare_parameter<bool>("compress_depth", true),
                               declare_parameter<bool>("image_fec_enabled", false), mbps,
-                              frame_trace_.get()));
+                              frame_trace_.get(), 1, 1, rgbd_pair_pipeline_ || stereo_ir_,
+                              image_audit_->enabled() ? image_audit_.get() : nullptr));
     const auto camera_tf_topic = declare_parameter<std::string>("camera_tf_topic", "/tf_static");
     subscriptions_.push_back(create_subscription<tf2_msgs::msg::TFMessage>(
         camera_tf_topic, rclcpp::QoS(10).reliable().transient_local(),
         [this](tf2_msgs::msg::TFMessage::ConstSharedPtr m) {
           for (const auto &transform : m->transforms) {
-            if (is_camera_internal_tf(transform))
+            if (is_camera_internal_tf(transform, stereo_ir_))
               camera_transforms_[transform.child_frame_id] = transform;
           }
         }));
@@ -643,7 +988,7 @@ public:
                                              [m] { return encode_bool(m->data); });
                                      });
     }
-    if (declare_parameter<bool>("enable_depth", true)) {
+    if (enable_depth) {
       subscribe<sensor_msgs::msg::Image>(
           declare_parameter<std::string>("depth_topic", "/camera/depth/image_rect_raw"),
           [this](sensor_msgs::msg::Image::ConstSharedPtr m) {
@@ -659,33 +1004,46 @@ public:
           declare_parameter<std::string>("camera_info_topic", "/camera/depth/camera_info"),
           [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m) { calibration_ = m; });
     }
-    if (declare_parameter<bool>("enable_color", false)) {
+    if (enable_color) {
       subscribe<sensor_msgs::msg::Image>(
           declare_parameter<std::string>("color_topic", "/camera/color/image_raw"),
-          [this](sensor_msgs::msg::Image::ConstSharedPtr m) {
+          [this](sensor_msgs::msg::Image::ConstSharedPtr m, const rclcpp::MessageInfo &info) {
             ++color_received_;
+            if (image_audit_->enabled()) {
+              const auto &rmw = info.get_rmw_message_info();
+              record_camera(ImageStage::CameraInput, Type::Color, stamp_ns(m->header.stamp),
+                            std::max<int64_t>(0, rmw.source_timestamp),
+                            std::max<int64_t>(0, rmw.received_timestamp));
+            }
             frame_trace_->record("sender_callback", Type::Color, 0,
                                  stamp_ns(m->header.stamp), m->data.size());
             if (!image_time_ready_.load(std::memory_order_acquire)) {
               ++color_gated_;
+              record_camera(ImageStage::GateRejected, Type::Color, stamp_ns(m->header.stamp));
               frame_trace_->record("sender_gate_rejected", Type::Color, 0,
                                    stamp_ns(m->header.stamp), 0);
               return;
             }
             if (!camera_stamp_valid(stamp_ns(m->header.stamp))) {
               ++color_stamp_rejected_;
+              record_camera(ImageStage::StampRejected, Type::Color, stamp_ns(m->header.stamp));
               frame_trace_->record("sender_stamp_rejected", Type::Color, 0,
                                    stamp_ns(m->header.stamp), 0);
               return;
             }
-            if (!color_limiter_.admit(color_rate_)) {
+            if (rgbd_frame_rate_limit_ && !color_limiter_.admit(color_rate_)) {
               ++color_rate_limited_;
+              record_camera(ImageStage::RateRejected, Type::Color, stamp_ns(m->header.stamp));
               frame_trace_->record("sender_rate_rejected", Type::Color, 0,
                                    stamp_ns(m->header.stamp), 0);
               return;
             }
             frame_trace_->record("sender_admitted", Type::Color, 0,
                                  stamp_ns(m->header.stamp), m->data.size());
+            if (rgbd_pair_pipeline_) {
+              submit_image_pair(Type::Color, std::move(m));
+              return;
+            }
             const auto quality = color_jpeg_quality_;
             queue(Type::Color, stamp_ns(m->header.stamp), camera_clock_,
                   [m, quality] {
@@ -696,34 +1054,47 @@ public:
           declare_parameter<std::string>("color_info_topic", "/camera/color/camera_info"),
           [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m) { color_calibration_ = m; });
     }
-    if (declare_parameter<bool>("enable_aligned_depth", false)) {
+    if (enable_aligned_depth) {
       subscribe<sensor_msgs::msg::Image>(
           declare_parameter<std::string>("aligned_depth_topic",
                                          "/camera/aligned_depth_to_color/image_raw"),
-          [this](sensor_msgs::msg::Image::ConstSharedPtr m) {
+          [this](sensor_msgs::msg::Image::ConstSharedPtr m, const rclcpp::MessageInfo &info) {
             ++aligned_received_;
+            if (image_audit_->enabled()) {
+              const auto &rmw = info.get_rmw_message_info();
+              record_camera(ImageStage::CameraInput, Type::AlignedDepth, stamp_ns(m->header.stamp),
+                            std::max<int64_t>(0, rmw.source_timestamp),
+                            std::max<int64_t>(0, rmw.received_timestamp));
+            }
             frame_trace_->record("sender_callback", Type::AlignedDepth, 0,
                                  stamp_ns(m->header.stamp), m->data.size());
             if (!image_time_ready_.load(std::memory_order_acquire)) {
               ++aligned_gated_;
+              record_camera(ImageStage::GateRejected, Type::AlignedDepth, stamp_ns(m->header.stamp));
               frame_trace_->record("sender_gate_rejected", Type::AlignedDepth, 0,
                                    stamp_ns(m->header.stamp), 0);
               return;
             }
             if (!camera_stamp_valid(stamp_ns(m->header.stamp))) {
               ++aligned_stamp_rejected_;
+              record_camera(ImageStage::StampRejected, Type::AlignedDepth, stamp_ns(m->header.stamp));
               frame_trace_->record("sender_stamp_rejected", Type::AlignedDepth, 0,
                                    stamp_ns(m->header.stamp), 0);
               return;
             }
-            if (!aligned_limiter_.admit(depth_rate_)) {
+            if (rgbd_frame_rate_limit_ && !aligned_limiter_.admit(depth_rate_)) {
               ++aligned_rate_limited_;
+              record_camera(ImageStage::RateRejected, Type::AlignedDepth, stamp_ns(m->header.stamp));
               frame_trace_->record("sender_rate_rejected", Type::AlignedDepth, 0,
                                    stamp_ns(m->header.stamp), 0);
               return;
             }
             frame_trace_->record("sender_admitted", Type::AlignedDepth, 0,
                                  stamp_ns(m->header.stamp), m->data.size());
+            if (rgbd_pair_pipeline_) {
+              submit_image_pair(Type::AlignedDepth, std::move(m));
+              return;
+            }
             double scale = depth_scale_;
             queue(Type::AlignedDepth, stamp_ns(m->header.stamp), camera_clock_,
                   [m, scale] { return encode_depth(*m, scale); });
@@ -732,6 +1103,39 @@ public:
           declare_parameter<std::string>("aligned_depth_info_topic",
                                          "/camera/aligned_depth_to_color/camera_info"),
           [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m) { aligned_calibration_ = m; });
+    }
+    if (stereo_ir_) {
+      for (size_t side = 0; side < infra_calibration_.size(); ++side) {
+        const auto suffix = std::to_string(side + 1);
+        const auto prefix = "/camera/infra" + suffix;
+        const Type type = side == 0 ? Type::InfraLeft : Type::InfraRight;
+        subscribe<sensor_msgs::msg::CameraInfo>(
+            declare_parameter<std::string>("infra" + suffix + "_info_topic", prefix + "/camera_info"),
+            [this, side](sensor_msgs::msg::CameraInfo::ConstSharedPtr m) { infra_calibration_[side] = m; });
+        subscribe<sensor_msgs::msg::Image>(
+            declare_parameter<std::string>("infra" + suffix + "_topic", prefix + "/image_rect_raw"),
+            [this, side, type](sensor_msgs::msg::Image::ConstSharedPtr m,
+                               const rclcpp::MessageInfo &info) {
+              ++infra_received_[side];
+              const auto stamp = stamp_ns(m->header.stamp);
+              if (image_audit_->enabled()) {
+                const auto &rmw = info.get_rmw_message_info();
+                record_camera(ImageStage::CameraInput, type, stamp,
+                              std::max<int64_t>(0, rmw.source_timestamp),
+                              std::max<int64_t>(0, rmw.received_timestamp));
+              }
+              frame_trace_->record("sender_callback", type, 0, stamp, m->data.size());
+              if (!image_time_ready_.load(std::memory_order_acquire)) {
+                record_camera(ImageStage::GateRejected, type, stamp);
+                return;
+              }
+              if (!camera_stamp_valid(stamp)) {
+                record_camera(ImageStage::StampRejected, type, stamp);
+                return;
+              }
+              submit_image_pair(type, std::move(m));
+            }, true);
+      }
     }
     timer_ = create_wall_timer(std::chrono::milliseconds(100), [this] { clock_tick(); });
     probe_running_.store(true, std::memory_order_release);

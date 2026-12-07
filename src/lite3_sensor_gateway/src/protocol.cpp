@@ -7,7 +7,7 @@
 namespace lite3_gateway {
 bool valid_type(Type t) {
   auto n = static_cast<uint8_t>(t);
-  return (n >= 1 && n <= 23);
+  return (n >= 1 && n < kTypeSlots);
 }
 const char *type_name(Type t) {
   switch (t) {
@@ -41,6 +41,16 @@ const char *type_name(Type t) {
     return "clock_status";
   case Type::CameraTf:
     return "camera_tf";
+  case Type::InfraLeft:
+    return "infra_left";
+  case Type::InfraRight:
+    return "infra_right";
+  case Type::InfraLeftInfo:
+    return "infra_left_info";
+  case Type::InfraRightInfo:
+    return "infra_right_info";
+  case Type::StereoTf:
+    return "stereo_tf";
   case Type::CmdVel:
     return "cmd_vel";
   default:
@@ -53,7 +63,7 @@ uint32_t checksum(const Bytes &b) {
 std::vector<Bytes> fragment(const Envelope &e, const Bytes &payload, bool fec) {
   if (!valid_type(e.type) || payload.empty() || payload.size() > kMaxMessage || !e.session ||
       !e.sequence || (e.flags == 1 && !is_depth(e.type)) ||
-      (e.flags == 2 && e.type != Type::Color) || e.flags > 2 || (fec && !is_image(e.type)))
+      (e.flags == 2 && e.type != Type::Color && !is_stereo_image(e.type)) || e.flags > 2 || (fec && !is_image(e.type)))
     throw std::runtime_error("invalid message");
   const size_t data_count = (payload.size() + kChunkSize - 1) / kChunkSize;
   const size_t parity_count = fec ? (data_count + kFecGroupSize - 1) / kFecGroupSize : 0;
@@ -128,7 +138,7 @@ Fragment parse_fragment(const Bytes &packet) {
       !f.env.session || !f.env.sequence || !f.total || f.total > kMaxMessage)
     throw std::runtime_error("invalid header");
   if ((f.env.flags == 1 && !is_depth(f.env.type)) ||
-      (f.env.flags == 2 && f.env.type != Type::Color))
+      (f.env.flags == 2 && f.env.type != Type::Color && !is_stereo_image(f.env.type)))
     throw std::runtime_error("invalid compression for stream");
   const size_t expected_data_count = (f.total + kChunkSize - 1) / kChunkSize;
   f.data_count = f.fec ? reserved : f.count;
@@ -182,6 +192,7 @@ void Reassembler::record_incomplete(const Pending &pending, double now, bool was
   event.fec_packet_count = pending.first.count - pending.first.data_count;
   event.fec_received_count = static_cast<uint16_t>(pending.parity_received);
   event.fec_recovered_count = static_cast<uint16_t>(pending.recovered);
+  event.first_fragment_ns = static_cast<uint64_t>(pending.started * 1e9);
   event.age_ns = static_cast<uint64_t>(std::max(0.0, now - pending.started) * 1e9);
   event.evicted = was_evicted;
   for (uint16_t index = 0; index < pending.first.data_count; ++index)
@@ -243,6 +254,32 @@ void Reassembler::expire(double now) {
       ++i;
   }
 }
+static bool same_assembly(const Fragment &a, const Fragment &f) {
+  return a.total == f.total && a.crc == f.crc && a.count == f.count &&
+         a.data_count == f.data_count && a.fec == f.fec && a.env.flags == f.env.flags &&
+         a.env.clock == f.env.clock && a.env.source_ns == f.env.source_ns &&
+         a.env.raw_source_ns == f.env.raw_source_ns && a.env.sent_ns == f.env.sent_ns;
+}
+bool Reassembler::waiting_for(const Fragment &f, double now) const {
+  if (session_ != f.env.session)
+    return false;
+  const auto it = pending_.find({static_cast<uint8_t>(f.env.type), f.env.sequence});
+  if (it == pending_.end())
+    return false;
+  const auto &p = it->second;
+  if (now - p.started > timeout_ || !same_assembly(p.first, f) || f.index >= f.count)
+    return false;
+  if (!f.parity)
+    return f.index < p.seen.size() && !p.seen[f.index];
+  if (f.index < f.data_count)
+    return false;
+  const auto block = size_t(f.index - f.data_count);
+  if (block >= p.parity_seen.size() || p.parity_seen[block])
+    return false;
+  const auto first = p.seen.begin() + block * kFecGroupSize;
+  const auto last = p.seen.begin() + std::min(p.seen.size(), (block + 1) * kFecGroupSize);
+  return std::find(first, last, false) != last;
+}
 bool Reassembler::accept(const Fragment &f, double now, Message &out) {
   expire(now);
   if (session_ != f.env.session) {
@@ -275,11 +312,7 @@ bool Reassembler::accept(const Fragment &f, double now, Message &out) {
   }
   auto &p = it->second;
   const auto &a = p.first;
-  if (a.total != f.total || a.crc != f.crc || a.count != f.count ||
-      a.data_count != f.data_count || a.fec != f.fec || a.env.flags != f.env.flags ||
-      a.env.clock != f.env.clock || a.env.source_ns != f.env.source_ns ||
-      a.env.raw_source_ns != f.env.raw_source_ns ||
-      a.env.sent_ns != f.env.sent_ns)
+  if (!same_assembly(a, f))
     throw std::runtime_error("conflicting fragment headers");
   if (f.parity) {
     const auto block = static_cast<uint16_t>(f.index - f.data_count);
@@ -310,6 +343,7 @@ bool Reassembler::accept(const Fragment &f, double now, Message &out) {
   out.fec_packet_count = f.count - f.data_count;
   out.fec_received_count = static_cast<uint16_t>(p.parity_received);
   out.fec_recovered_count = static_cast<uint16_t>(p.recovered);
+  out.first_fragment_ns = static_cast<uint64_t>(p.started * 1e9);
   out.reassembly_ns = static_cast<uint64_t>(std::max(0.0, now - p.started) * 1e9);
   allocated_ -= f.total;
   pending_.erase(it);

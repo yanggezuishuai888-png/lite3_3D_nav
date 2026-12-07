@@ -1,0 +1,16 @@
+lite3_gateway_sender:
+  ros__parameters:
+    bind_ip: "192.168.50.2"
+    pc_ip: "192.168.50.1"
+    telemetry_port: 45001
+    image_port: 45003
+    stereo_ir: true
+    enable_depth: false
+    infra_jpeg_quality: 90
+    image_fec_enabled: true
+    image_max_mbps: 40.0
+    image_qos_depth: 4
+    camera_max_age_ms: 250
+    require_peer_clock_for_publish: false
+    motion_clock_domain: 1
+    camera_clock_domain: 2

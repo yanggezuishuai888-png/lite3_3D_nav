@@ -16,9 +16,7 @@ lite3_gateway_sender:
     # Protocol v3 adds one XOR parity datagram per ten image data datagrams.
     # The receiver remains backward-compatible with protocol v2.
     image_fec_enabled: true
-    # Correlates encoded frames and UDP fragmentation with the PC trace by
-    # type/sequence/source timestamp. The file is recreated on each start.
-    image_trace_file: "/tmp/lite3-sender-frame-trace.csv"
+    image_trace_file: ""
     camera_max_age_ms: 250
     image_qos_depth: 1
     motion_qos_depth: 200
@@ -27,6 +25,8 @@ lite3_gateway_sender:
     # The validated 2.4 GHz link sustained 40 Mbit/s dog->PC. Keep the image
     # shaper at that measured envelope until a representative RGB-D test passes.
     image_max_mbps: 40.0
+    rgbd_frame_rate_limit: false
+    rgbd_pair_pipeline: true
     depth_max_hz: 15.0
     color_max_hz: 15.0
     depth_scale_m: 0.001

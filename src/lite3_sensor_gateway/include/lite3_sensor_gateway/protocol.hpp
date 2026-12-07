@@ -37,10 +37,17 @@ enum class Type : uint8_t {
   StatusUltrasound = 20,
   StatusCamera = 21,
   StatusLidar = 22,
-  CmdVel = 23
+  CmdVel = 23,
+  InfraLeft = 24,
+  InfraRight = 25,
+  InfraLeftInfo = 26,
+  InfraRightInfo = 27,
+  StereoTf = 28
 };
+constexpr size_t kTypeSlots = static_cast<uint8_t>(Type::StereoTf) + 1;
+inline bool is_stereo_image(Type t) { return t == Type::InfraLeft || t == Type::InfraRight; }
 inline bool is_image(Type t) {
-  return t == Type::Depth || t == Type::Color || t == Type::AlignedDepth;
+  return t == Type::Depth || t == Type::Color || t == Type::AlignedDepth || is_stereo_image(t);
 }
 inline bool is_depth(Type t) { return t == Type::Depth || t == Type::AlignedDepth; }
 enum class ClockDomain : uint8_t { Unknown = 0, Steady = 1, System = 2 };
@@ -147,20 +154,25 @@ struct Message {
   Bytes payload;
   uint16_t fragment_count = 0;
   uint16_t fec_packet_count = 0, fec_received_count = 0, fec_recovered_count = 0;
-  uint64_t reassembly_ns = 0;
+  uint64_t reassembly_ns = 0, first_fragment_ns = 0;
 };
 struct IncompleteAssembly {
   Envelope env;
   uint32_t total_bytes = 0;
   uint16_t fragment_count = 0, received_count = 0;
   uint16_t fec_packet_count = 0, fec_received_count = 0, fec_recovered_count = 0;
-  uint64_t age_ns = 0;
+  uint64_t age_ns = 0, first_fragment_ns = 0;
   bool evicted = false;
   std::vector<uint16_t> missing_indices;
 };
 uint32_t checksum(const Bytes &b);
 std::vector<Bytes> fragment(const Envelope &e, const Bytes &payload, bool fec = false);
 Fragment parse_fragment(const Bytes &packet);
+// The last four wire header fields are index, count, length and data count.
+inline uint16_t wire_fragment_index(const Bytes &packet) {
+  const auto offset = kHeaderSize - 8;
+  return static_cast<uint16_t>((uint16_t(packet.at(offset)) << 8) | packet.at(offset + 1));
+}
 Bytes compress_payload(const Bytes &b);
 Bytes decompress_payload(const Bytes &b);
 class Reassembler {
@@ -186,6 +198,7 @@ public:
   uint64_t expired = 0, duplicates = 0, evicted = 0;
   explicit Reassembler(double timeout = 0.25) : timeout_(timeout) {}
   bool accept(const Fragment &f, double now, Message &out);
+  bool waiting_for(const Fragment &f, double now) const;
   void expire(double now);
   std::vector<IncompleteAssembly> take_incomplete();
   void clear() {

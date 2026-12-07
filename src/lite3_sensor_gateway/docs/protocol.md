@@ -10,9 +10,9 @@ This application protocol carries explicitly encoded fields, not native C/C++ st
 | 4 | 1 | Version = 2 (unprotected) or 3 (image XOR FEC) |
 | 5 | 1 | Message type |
 | 6 | 1 | Source clock: 0 unknown, 1 steady, 2 system |
-| 7 | 1 | Flags: 0 raw, 1 zlib-compressed depth (raw or aligned) |
+| 7 | 1 | Flags: 0 raw, 1 zlib-compressed depth (raw or aligned), 2 JPEG |
 | 8 | 8 | Nonzero random sender session |
-| 16 | 8 | Nonzero per-stream sequence, increasing within session |
+| 16 | 8 | Nonzero sequence within session, shared by the two eyes for stereo |
 | 24 | 8 | Sender Unix/system time ns, sampled before packetization |
 | 32 | 8 | Output header time ns (Unix/system; 0 for unstamped streams) |
 | 40 | 8 | Original steady header time ns for IMU/odom; otherwise 0 |
@@ -23,7 +23,7 @@ This application protocol carries explicitly encoded fields, not native C/C++ st
 | 60 | 2 | This fragment's payload length |
 | 62 | 2 | v2: reserved = 0; v3: data-fragment count |
 
-Max datagram 1200 bytes; max fragment data 1136. All but the last data fragment must have exactly 1136 bytes. Max message payload 16 MiB, max 4 concurrent assemblies and 32 MiB allocated per reassembler. Assembly expires 250 ms after the first fragment is received, without retries. Frame loss is acceptable; partial image publication is forbidden. Sequences are assigned when dequeued for sending; replacement in the sender latest-only queue is counted separately in sender logs, not reflected by sequence gaps.
+Max datagram 1200 bytes; max fragment data 1136. All but the last data fragment must have exactly 1136 bytes. Max message payload 16 MiB, max 4 concurrent assemblies and 32 MiB allocated per reassembler. Assembly expires 250 ms after the first fragment is received, without retries. Frame loss is acceptable; partial image publication is forbidden. Sequences are assigned at Sender admission. Sender logs separately count replacement in the latest-only queue.
 
 Protocol v3 is only valid for image types. It appends one 1136-byte XOR parity datagram to every group of up to ten data fragments. Parity indices start at `data_fragment_count`, in group order. A receiver can reconstruct exactly one missing data fragment in each group; two or more losses in the same group remain incomplete and are rejected at the normal deadline. The original full-payload CRC is verified after recovery, so corrupt recovery cannot be published. A complete frame may be published before trailing parity arrives; such parity is counted separately as late/redundant FEC, not as an old business packet. The receiver accepts both v2 and v3, permitting receiver-first deployment; a v2 receiver rejects v3.
 
@@ -49,6 +49,9 @@ Strings and byte arrays have a u32 length followed by that many bytes. Max strin
 - 14 ClockStatus: qualified (u8), signed dog-to-PC offset (u64 two's complement), bound/RTT/mapping uncertainty/probe age/jump count (five u64), followed by optional sender probe sent/accepted/rejected/ignored/good-sample counters (five u64). New receivers accept both the original and extended payload during receiver-first deployment.
 - 15 CameraTf: u8 count (five required for publication), then repeated parent/child frame strings, translation xyz and quaternion xyzw (all f64). The allowed edges are `camera_link` to depth/color/aligned-depth-to-color frames, `camera_depth_frame` to its optical frame, and `camera_aligned_depth_to_color_frame` to `camera_color_optical_frame`. No timestamp is transmitted. Sender replays the complete set every second so a restarted receiver can recover.
 - 16–22: one byte Bool (0 or 1), respectively imu/odom/odom2/joint/ultrasound/realsense/lidar source status.
+- 24 InfraLeft and 25 InfraRight: JPEG image payload with the metadata layout of type 8, encoding `mono8` and flag 2. The eyes share a session, sequence and source timestamp. Each eye is independently fragmented and CRC checked. The stereo Receiver retains up to four partial pairs for at most 250 ms from the first fragment and publishes only fully decoded pairs with matching source times.
+- 26 InfraLeftInfo and 27 InfraRightInfo: `CameraInfo` payload as in type 7. The Receiver repeats the appropriate cached calibration with the source stamp of each published eye.
+- 28 StereoTf: payload as in type 15 with the four camera-internal edges `camera_link → camera_infraN_frame → camera_infraN_optical_frame` for N=1,2. Stereo and RGB-D retain separate TF type IDs and use the same heartbeat.
 
 The receiver establishes a new session only from a complete, valid heartbeat. It remembers the most recent 128 retired sessions to reject delayed packets after restart. It discards duplicate or older completed sequences for each stream. A new session clears source freshness, cached calibration and unfinished frames, and publishes false statuses until updates arrive. Late joiners recover at the next heartbeat; there is no handshake, ACK or retransmission.
 

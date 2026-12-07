@@ -1,0 +1,82 @@
+camera:
+  camera:
+    ros__parameters:
+      device_type: '' # 按设备型号筛选，相机自动识别
+      serial_no: '' # 按序列号筛选，相机自动识别
+      usb_port_id: '' # 按 USB 端口筛选，相机自动识别
+
+      enable_color: false
+      color_width: 640 # RGB 图像宽度
+      color_height: 480 # RGB 图像高度
+      color_fps: 15.0 # RGB 帧率
+      color_qos: SENSOR_DATA # RGB 传感器数据 QoS
+
+      enable_depth: false
+      depth_width: 640 # 深度图宽度
+      depth_height: 480 # 深度图高度
+      depth_fps: 15.0 # 深度帧率
+      depth_qos: SENSOR_DATA # 深度传感器数据 QoS
+
+      enable_infra1: true
+      enable_infra2: true
+      infra_width: 640
+      infra_height: 480
+      infra_fps: 15.0
+      infra_qos: SENSOR_DATA # 红外传感器数据 QoS
+      infra_rgb: false # 不将红外流按 RGB 处理
+
+      enable_fisheye1: false # 关闭鱼眼一号流
+      enable_fisheye2: false # 关闭鱼眼二号流
+      fisheye_width: -1 # 鱼眼宽度，关闭时忽略
+      fisheye_height: -1 # 鱼眼高度，关闭时忽略
+      fisheye_fps: -1.0 # 鱼眼帧率，关闭时忽略
+      fisheye_qos: SENSOR_DATA # 鱼眼传感器数据 QoS
+
+      enable_confidence: false # 关闭深度置信度流
+      confidence_width: -1 # 置信度图宽度，关闭时忽略
+      confidence_height: -1 # 置信度图高度，关闭时忽略
+      confidence_fps: -1.0 # 置信度帧率，关闭时忽略
+      confidence_qos: SENSOR_DATA # 置信度传感器数据 QoS
+
+      enable_gyro: false # 关闭相机陀螺仪流
+      enable_accel: false # 关闭相机加速度计流
+      gyro_fps: -1.0 # 陀螺仪帧率，关闭时忽略
+      accel_fps: -1.0 # 加速度计帧率，关闭时忽略
+      unite_imu_method: '' # 不合并相机 IMU 数据
+      linear_accel_cov: 0.01 # 加速度计线性协方差
+
+      enable_pointcloud: false # 建图时关闭狗端点云，避免非关键计算占用资源
+      enable_frameset_worker: false # 使用容量一的最新帧线程，避免处理反压相机回调
+      pointcloud_texture_stream: RS2_STREAM_COLOR # 使用 RGB 图像作为点云纹理
+      pointcloud_texture_index: 0 # 使用第一个 RGB 图像流
+      pointcloud_qos: SENSOR_DATA # 点云传感器数据 QoS
+      allow_no_texture_points: false # 不输出缺少纹理的点
+      ordered_pc: false # 不强制按图像顺序组织点云
+      enable_sync: false # 是否同步相机数据流
+      align_depth: false
+
+      filters: '' # 不额外启用深度滤波器
+      temporal.holes_fill: 0 # 关闭时间滤波孔洞填充
+      clip_distance: -2.0 # 不启用距离裁剪
+      filter_voxel: true # 启用体素降采样
+      filter_leaf_size_m: 0.05 # 体素边长为五厘米
+
+      json_file_path: '' # 不加载相机高级 JSON 配置
+      initial_reset: false # 启动时不重置相机
+      wait_for_device_timeout: -1.0 # 无限等待相机连接
+      reconnect_timeout: 1.0 # 断连后每秒尝试重连
+      diagnostics_period: 0.0 # 关闭周期诊断输出
+      frame_trace_file: '' # 默认不记录驱动帧时序
+      tf_publish_rate: 0.0 # 使用默认 TF 发布行为
+      calib_odom_file: '' # 不加载 T265 里程计标定文件
+      topic_odom_in: '' # 不订阅外部里程计
+      rosbag_filename: '' # 不从 rosbag 读取相机数据
+
+      stereo_module:
+        exposure:
+          '1': 7500 # HDR 第一组曝光值
+          '2': 1 # HDR 第二组曝光值
+        gain:
+          '1': 16 # HDR 第一组增益
+          '2': 16 # HDR 第二组增益
+        emitter_enabled: 0

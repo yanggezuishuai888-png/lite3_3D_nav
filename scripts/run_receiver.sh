@@ -2,6 +2,15 @@
 
 _lite3_receiver_run() {
   local script_dir workspace time_mode_file time_mode profile_root receiver_config command_config
+  local camera_mode=rgbd stereo_install="" package_dir
+  if [[ "${1:-}" == --camera ]]; then
+    camera_mode="${2:-}"
+    shift 2 || return 2
+  fi
+  if [[ $# -gt 0 || ( "${camera_mode}" != rgbd && "${camera_mode}" != stereo-ir ) ]]; then
+    printf 'Usage: %s [--camera rgbd|stereo-ir]\n' "${BASH_SOURCE[0]}" >&2
+    return 2
+  fi
   local pid_file pid wrapper_pid existing existing_pgid existing_args status old_int old_term i
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 1
   workspace="$(cd "${script_dir}/.." && pwd)" || return 1
@@ -19,8 +28,22 @@ _lite3_receiver_run() {
   profile_root="${LITE3_GATEWAY_PROFILE_ROOT:-${workspace}/src/lite3_sensor_gateway/config/profiles}"
   receiver_config="${profile_root}/${time_mode}/receiver.yaml"
   command_config="${profile_root}/${time_mode}/command_sender.yaml"
+  if [[ "${camera_mode}" == stereo-ir ]]; then
+    if [[ "${time_mode}" != wireless-source ]]; then
+      printf 'Stereo IR currently has a wireless-source gateway profile.\n' >&2
+      return 2
+    fi
+    stereo_install="${LITE3_STEREO_INSTALL:-${workspace}/build/stereo-ir/install}"
+    package_dir="${stereo_install}/lite3_sensor_gateway"
+    receiver_config="${package_dir}/share/lite3_sensor_gateway/config/profiles/wireless-source-stereo-ir/receiver.yaml"
+    if [[ ! -r "${stereo_install}/local_setup.bash" ||
+          ! -x "${package_dir}/lib/lite3_sensor_gateway/receiver" ]]; then
+      printf 'Stereo gateway build is missing: %s\n' "${stereo_install}" >&2
+      return 1
+    fi
+  fi
   if [[ ! -r "${receiver_config}" || ! -r "${command_config}" ]]; then
-    printf 'Gateway profile is incomplete: %s\n' "${profile_root}/${time_mode}" >&2
+    printf 'Gateway configuration missing: %s or %s\n' "${receiver_config}" "${command_config}" >&2
     return 1
   fi
 
@@ -47,15 +70,17 @@ _lite3_receiver_run() {
   rm -f -- "${pid_file}"
   setsid --wait bash -c '
     pid_file="$1"
-    shift
+    stereo_install="$2"
+    shift 2
+    if [[ -n "$stereo_install" ]]; then source "$stereo_install/local_setup.bash" || exit 1; fi
     printf "%s\n" "$$" > "${pid_file}" || exit 1
     exec "$@"
-  ' _ "${pid_file}" ros2 launch lite3_sensor_gateway receiver_with_command.launch.py \
+  ' _ "${pid_file}" "${stereo_install}" ros2 launch lite3_sensor_gateway receiver_with_command.launch.py \
     "receiver_config:=${receiver_config}" \
     "command_config:=${command_config}" &
   wrapper_pid=$!
 
-  for ((i=0; i<100; i++)); do
+  for ((i=0; i<200; i++)); do
     if [[ -s "${pid_file}" ]]; then
       pid="$(<"${pid_file}")"
       [[ "${pid}" =~ ^[0-9]+$ ]] && break
@@ -102,8 +127,8 @@ _lite3_receiver_run() {
   trap "_lite3_receiver_stop_group '${pid}' INT" INT
   trap "_lite3_receiver_stop_group '${pid}' TERM" TERM
 
-  printf 'Lite3 receiver and command sender started in %s mode (PID/PGID %s). Press Ctrl+C to stop both.\n' \
-    "${time_mode}" "${pid}"
+  printf 'Lite3 receiver and command sender started in %s / %s mode (PID/PGID %s). Press Ctrl+C to stop both.\n' \
+    "${time_mode}" "${camera_mode}" "${pid}"
   wait "${wrapper_pid}"
   status=$?
 
@@ -122,15 +147,15 @@ _lite3_receiver_run() {
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   _lite3_receiver_source_entry() {
     local result
-    _lite3_receiver_run
+    _lite3_receiver_run "$@"
     result=$?
     unset -f _lite3_receiver_run _lite3_receiver_source_entry
     return "${result}"
   }
-  _lite3_receiver_source_entry
+  _lite3_receiver_source_entry "$@"
   return $?
 fi
-_lite3_receiver_run
+_lite3_receiver_run "$@"
 _lite3_receiver_status=$?
 unset -f _lite3_receiver_run
 exit "${_lite3_receiver_status}"

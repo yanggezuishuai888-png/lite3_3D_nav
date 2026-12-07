@@ -84,9 +84,19 @@ case "${1:-start}" in
     exit 1
     ;;
   *)
-    echo "Usage: $0 {start|stop|status} [launch arguments...]" >&2
+    echo "Usage: $0 {start|stop|status} [--camera rgbd|stereo-ir] [launch arguments...]" >&2
     exit 2
     ;;
+esac
+
+camera_mode=rgbd
+if [[ "${1:-}" == --camera ]]; then
+  camera_mode="${2:-}"
+  shift 2 || exit 2
+fi
+case "${camera_mode}" in
+  rgbd|stereo-ir) ;;
+  *) echo "Unknown camera mode: ${camera_mode}" >&2; exit 2 ;;
 esac
 
 exec {lock_fd}>"${lock_file}"
@@ -139,8 +149,23 @@ fi
 profile_root="${LITE3_GATEWAY_PROFILE_ROOT:-${workspace}/src/lite3_sensor_gateway/config/profiles}"
 sender_config="${profile_root}/${time_mode}/sender.yaml"
 command_config="${profile_root}/${time_mode}/command_receiver.yaml"
+stereo_setup=""
+if [[ "${camera_mode}" == stereo-ir ]]; then
+  if [[ "${time_mode}" != wireless-source ]]; then
+    echo "Stereo IR currently has a wireless-source gateway profile." >&2
+    exit 2
+  fi
+  stereo_install="${LITE3_STEREO_INSTALL:-${workspace}/build/stereo-ir/install}"
+  stereo_setup="${stereo_install}/local_setup.bash"
+  package_dir="${stereo_install}/lite3_sensor_gateway"
+  sender_config="${package_dir}/share/lite3_sensor_gateway/config/profiles/wireless-source-stereo-ir/sender.yaml"
+  if [[ ! -r "${stereo_setup}" || ! -x "${package_dir}/lib/lite3_sensor_gateway/sender" ]]; then
+    echo "Stereo gateway build is missing: ${stereo_install}" >&2
+    exit 1
+  fi
+fi
 if [[ ! -r "${sender_config}" || ! -r "${command_config}" ]]; then
-  echo "Gateway profile is incomplete: ${profile_root}/${time_mode}" >&2
+  echo "Gateway configuration missing: ${sender_config} or ${command_config}" >&2
   exit 1
 fi
 
@@ -149,7 +174,13 @@ has_sender_config=false
 has_command_config=false
 for arg in "${launch_args[@]}"; do
   case "${arg}" in
-    config:=*) has_sender_config=true ;;
+    config:=*)
+      if [[ "${camera_mode}" == stereo-ir ]]; then
+        echo "Use the matching stereo Sender profile with --camera stereo-ir." >&2
+        exit 2
+      fi
+      has_sender_config=true
+      ;;
     command_config:=*) has_command_config=true ;;
   esac
 done
@@ -159,18 +190,21 @@ fi
 if [[ "${has_command_config}" == false ]]; then
   launch_args+=("command_config:=${command_config}")
 fi
-echo "Gateway profile: ${time_mode} (${profile_root}/${time_mode})"
+echo "Gateway time mode: ${time_mode}, camera mode: ${camera_mode}"
 
 setsid bash -c '
   set -e
   source /opt/ros/foxy/setup.bash
   source /home/ysc/workspace/lite3_ws/install/local_setup.bash
+  stereo_setup="$1"
+  shift
+  if [[ -n "$stereo_setup" ]]; then source "$stereo_setup"; fi
   export ROS_DOMAIN_ID=0
   export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
   exec ros2 launch lite3_sensor_gateway sender.launch.py "$@"
-' _ "${launch_args[@]}" &
+' _ "${stereo_setup}" "${launch_args[@]}" &
 launch_pid=$!
-for ((i = 0; i < 20; ++i)); do
+for ((i = 0; i < 100; ++i)); do
   if is_our_launch "${launch_pid}"; then
     break
   fi

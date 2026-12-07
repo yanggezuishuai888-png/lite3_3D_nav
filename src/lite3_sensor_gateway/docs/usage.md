@@ -179,3 +179,70 @@ colcon test-result --verbose
 本设备曾因 PC 残留的域 0 Jazzy CLI daemon 发现流量，在 Foxy CycloneDDS 初始化期间段错误。PC 接收节点在域 74 并不代表其他 PC 进程也已离开域 0。详见 [定位与跨机测试记录](dds_crash_smoke.md)。
 
 PC 检查 `pgrep -af ros2-daemon`；确认残留域 0 daemon 后，可用 `ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp ros2 daemon stop` 精确停止它。后续每个 ROS 终端先加载 PC 域 74 环境。不要因此关闭正常的域 74 UDP 接收节点，也不要未经检查替换 DDS 或修改厂家服务。
+
+## 无线 RGB-D 审验
+
+先用已编译的审验版 Sender 和 Receiver，以正常入口启动。在各自终端设置独立且尚不存在的输出路径。也可用节点参数 `image_audit_file` 覆盖环境变量。
+
+- 狗端在正常启动 Sender 前执行 `export LITE3_IMAGE_AUDIT_FILE=/tmp/lite3-sender-audit.csv`。
+- PC 在正常启动 Receiver 前执行 `export LITE3_IMAGE_AUDIT_FILE=/tmp/lite3-receiver-audit.csv`。
+- 保持 `image_trace_file: ""`，正常运行 3 分钟。用正常停止命令结束网关，使内存记录导出。强制结束进程会丢失未导出的记录。退出时如文件已存在，程序保留该文件并报告导出失败。再次测试请换新文件名。要关闭审验，启动前执行 `unset LITE3_IMAGE_AUDIT_FILE`，节点参数留空。
+- 需要录包边界证据时，使用实际业务的录包方式。相机边界可在测试结束后一次导出同一时段的 `realsense_ros2.service` 日志。
+- 每个线程使用独立的 65,536 条定长记录，不记录图像内容。报告里的 `ring_overwritten_records` 必须为零才能代表完整运行区间。启用后 Sender 和 Receiver 的记录内存上限分别约为 10.5 MiB 和 7 MiB。
+
+PC ROS 环境中执行以下命令。没有录包或相机日志时可省略对应选项。
+
+```bash
+python3 third_party/orb3_tools/audit/analyze_rgbd_audit.py sender.csv receiver.csv \
+  --bag /path/to/bag --camera-log realsense-window.log > rgbd-audit.json
+```
+
+`stage_summary` 统计每一级的相邻完整对间隔。`slow_pairs` 列出各级相同两对的间隔。袋内时间是 rosbag 存储接收时间，不用于推导跨机绝对延时。`camera_dds_source` 和 `camera_dds_receive` 取狗端 RMW 元数据，后端返回零时相应级为空。相机 SDK 和同步器阶段使用已有计数。若这些计数增加且需要定位到具体相机帧，再加相机侧逐帧审验。
+
+`send_failures` 与 `incomplete_assemblies` 按会话、流类型和序号关联。错误索引使用线上的分片索引，FEC 的校验分片会交错发送。过期记录保留完整缺片数和前 16 个缺片索引。两端的单调时钟各自在本机计算阶段耗时。发送成功表示内核接收了所有数据报，发布成功表示 Receiver 的 ROS 调用返回。
+
+Receiver 的 `old_missing_fragment` 仅在分片因旧序号被过滤、所属图像仍在重组期限内且仍缺该数据或校验分片时记录。`incomplete_assemblies` 分别列出去重后的数据与校验索引。若 `all_missing_data_seen_in_old_filter` 为真，表明该次重组缺少的数据片都曾在截止前抵达过滤点。旧版导出的 CSV 没有这项观测能力。空列表也无法判定截止后是否曾收到该分片。
+
+Sender 启用 `image_audit_file` 后，若单张图像从开始发送到最后一个 UDP 数据报提交所用时间超过字节预算 10 ms，报告的 `send_over_budget` 会显示总耗时、发送预算、超预算时长、限速等待的最大迟到，以及发送线程 CPU 耗时。字节预算按 UDP 负载计算，包含网关头和 FEC 分片。等待迟到只统计截止前进入的限速等待，包含线程唤醒和重新获得锁的延迟。线程 CPU 时间包含用户态和内核态执行时间。两者用于缩小范围，尚不能单独区分内核调度和锁竞争。
+
+
+## 双 IR 无线收发
+
+狗端使用原版 D435i 驱动和经过实测的双 IR 配置。无线收发通过 `--camera stereo-ir` 选择左右 IR 图像及标定，外置 IMU、足式里程计、超声、手柄、传感器状态仍走现有网关。两端继续使用 `wireless-source` 的命令配置。默认相机模式为 `rgbd`。
+
+### 狗端安装和启动
+
+下面的命令适用于将 `scripts/dog` 中的服务、安装脚本、模式脚本、探针、相机 YAML 和 Sender 启动脚本一同放到 `~/workspace/lite3_ws/build/stereo-ir/deploy` 的部署。先在原终端用 Ctrl+C 退出手工启动的相机驱动。安装脚本写入系统服务和相机 YAML，保留原相机服务的开机启动设置。
+
+```bash
+cd ~/workspace/lite3_ws
+sudo bash build/stereo-ir/deploy/install_stereo_camera.sh
+sudo lite3-camera-mode stereo-ir
+bash build/stereo-ir/deploy/start_sensor_gateway.sh start --camera stereo-ir
+```
+
+切换脚本让系统只运行一个相机服务，留出约 10 秒设备释放时间。双 IR 服务以取得五个同源图像对作为启动成功的条件。通过切换脚本操作时，双 IR 启动失败会切回原 RGB-D 并验实际出帧。厂家相机状态仍由 `sensor_checker` 上报，该状态依赖深度点云，双 IR 出帧以服务探针和 PC 配对统计核实。
+
+### PC 收发与录包
+
+```bash
+cd ~/ros2_ws
+bash scripts/run_receiver.sh --camera stereo-ir
+```
+
+另开一个 PC 终端录包。默认 MCAP，Ctrl+C 停止并完成索引。180 秒的左右解码图像约占 1.66 GB，另预留遥测和文件开销。
+
+```bash
+cd ~/ros2_ws
+bash scripts/record_stereo_gateway.sh "$HOME/bag/lite3-stereo-ir-test"
+source scripts/pc_ros_env.bash
+python3 third_party/orb3_tools/audit/audit_stereo_gateway_bag.py "$HOME/bag/lite3-stereo-ir-test"
+```
+
+直接使用 `ros2 bag record` 时，可以用 `--qos-profile-overrides-path "$HOME/ros2_ws/third_party/orb3_tools/config/stereo_bag_qos.yaml"` 接收已发布的 `/tf_static`。
+
+输出图像为 `/lite3/camera/infra{1,2}/image_rect_raw`，接收端只有在两张图都通过重组和解码后才会发布，并保留相同的源时间戳。图像使用灰度 JPEG Q90 传输，外置 IMU 输出为 `/lite3/imu/data`。验收同时检查 PC ROS 交付间隔和录包内的源时间间隔，并复核两路 CameraInfo、静态 TF、遥测和诊断是否有实际记录。
+
+### 回滚
+
+结束 PC 和狗端的双目收发，在狗端执行 `sudo lite3-camera-mode rgbd`。该命令停止双 IR 相机、释放设备、启动原服务并检查彩色和对齐深度配对。恢复时两端用原启动脚本的默认相机模式。两种收发模式共用无线端口，同一端只启动一套。

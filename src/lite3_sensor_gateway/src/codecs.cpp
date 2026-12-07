@@ -261,18 +261,27 @@ sensor_msgs::msg::Image decode_color(const Bytes &b) {
   validate_color(m);
   return m;
 }
-Bytes encode_color_jpeg(const sensor_msgs::msg::Image &m, int quality) {
-  validate_color(m);
+namespace {
+Bytes encode_jpeg(const sensor_msgs::msg::Image &m, int quality, bool mono) {
+  if (mono) {
+    if (!m.width || !m.height || m.width > 8192 || m.height > 8192 ||
+        m.encoding != "mono8" || m.is_bigendian > 1 || m.step < m.width ||
+        uint64_t(m.step) * m.height != m.data.size() || m.data.size() > kMaxMessage - 8192)
+      throw std::runtime_error("invalid mono8 JPEG input");
+  } else {
+    validate_color(m);
+  }
   if (quality < 1 || quality > 100)
     throw std::runtime_error("invalid JPEG quality");
-  cv::Mat source(m.height, m.width, CV_8UC3, const_cast<uint8_t *>(m.data.data()), m.step);
-  cv::Mat bgr;
+  cv::Mat source(m.height, m.width, mono ? CV_8UC1 : CV_8UC3,
+                 const_cast<uint8_t *>(m.data.data()), m.step);
+  cv::Mat jpeg_input;
   if (m.encoding == "rgb8")
-    cv::cvtColor(source, bgr, cv::COLOR_RGB2BGR);
+    cv::cvtColor(source, jpeg_input, cv::COLOR_RGB2BGR);
   else
-    bgr = source;
+    jpeg_input = source;
   Bytes jpeg;
-  if (!cv::imencode(".jpg", bgr, jpeg, {cv::IMWRITE_JPEG_QUALITY, quality}))
+  if (!cv::imencode(".jpg", jpeg_input, jpeg, {cv::IMWRITE_JPEG_QUALITY, quality}))
     throw std::runtime_error("JPEG encoding failed");
   Writer w;
   header(w, m.header);
@@ -284,7 +293,7 @@ Bytes encode_color_jpeg(const sensor_msgs::msg::Image &m, int quality) {
   w.bytes(jpeg);
   return w.data;
 }
-sensor_msgs::msg::Image decode_color_jpeg(const Bytes &b) {
+sensor_msgs::msg::Image decode_jpeg(const Bytes &b, bool mono) {
   Reader r(b);
   sensor_msgs::msg::Image m;
   header(r, m.header);
@@ -295,24 +304,40 @@ sensor_msgs::msg::Image decode_color_jpeg(const Bytes &b) {
   m.step = r.u32();
   auto jpeg = r.bytes();
   r.finish();
-  if (!m.width || !m.height || m.width > 8192 || m.height > 8192 ||
-      (m.encoding != "rgb8" && m.encoding != "bgr8") || m.is_bigendian > 1 ||
-      m.step < uint64_t(m.width) * 3 || uint64_t(m.step) * m.height > kMaxMessage - 8192)
+  const uint64_t row_bytes = uint64_t(m.width) * (mono ? 1 : 3);
+  const bool valid_encoding = mono ? m.encoding == "mono8" :
+                                     m.encoding == "rgb8" || m.encoding == "bgr8";
+  if (!m.width || !m.height || m.width > 8192 || m.height > 8192 || !valid_encoding ||
+      m.is_bigendian > 1 || m.step < row_bytes || uint64_t(m.step) * m.height > kMaxMessage - 8192)
     throw std::runtime_error("invalid JPEG image metadata");
   cv::Mat encoded(1, jpeg.size(), CV_8UC1, jpeg.data());
-  cv::Mat decoded = cv::imdecode(encoded, cv::IMREAD_COLOR);
+  cv::Mat decoded = cv::imdecode(encoded, mono ? cv::IMREAD_GRAYSCALE : cv::IMREAD_COLOR);
   if (decoded.empty() || decoded.cols != static_cast<int>(m.width) ||
-      decoded.rows != static_cast<int>(m.height) || decoded.type() != CV_8UC3)
+      decoded.rows != static_cast<int>(m.height) || decoded.type() != (mono ? CV_8UC1 : CV_8UC3))
     throw std::runtime_error("invalid JPEG image dimensions");
   if (m.encoding == "rgb8")
     cv::cvtColor(decoded, decoded, cv::COLOR_BGR2RGB);
   m.data.resize(uint64_t(m.step) * m.height, 0);
   for (uint32_t row = 0; row < m.height; ++row)
-    std::memcpy(m.data.data() + uint64_t(row) * m.step, decoded.ptr(row), uint64_t(m.width) * 3);
-  validate_color(m);
+    std::memcpy(m.data.data() + uint64_t(row) * m.step, decoded.ptr(row), row_bytes);
   return m;
 }
-bool is_camera_internal_tf(const geometry_msgs::msg::TransformStamped &t) {
+} // namespace
+Bytes encode_color_jpeg(const sensor_msgs::msg::Image &m, int quality) {
+  return encode_jpeg(m, quality, false);
+}
+Bytes encode_mono_jpeg(const sensor_msgs::msg::Image &m, int quality) {
+  return encode_jpeg(m, quality, true);
+}
+sensor_msgs::msg::Image decode_color_jpeg(const Bytes &b) { return decode_jpeg(b, false); }
+sensor_msgs::msg::Image decode_mono_jpeg(const Bytes &b) { return decode_jpeg(b, true); }
+
+bool is_camera_internal_tf(const geometry_msgs::msg::TransformStamped &t, bool stereo) {
+  if (stereo)
+    return (t.header.frame_id == "camera_link" &&
+            (t.child_frame_id == "camera_infra1_frame" || t.child_frame_id == "camera_infra2_frame")) ||
+           (t.header.frame_id == "camera_infra1_frame" && t.child_frame_id == kInfraLeftFrame) ||
+           (t.header.frame_id == "camera_infra2_frame" && t.child_frame_id == kInfraRightFrame);
   return (t.header.frame_id == "camera_link" &&
           (t.child_frame_id == "camera_depth_frame" ||
            t.child_frame_id == "camera_color_frame" ||
@@ -323,23 +348,23 @@ bool is_camera_internal_tf(const geometry_msgs::msg::TransformStamped &t) {
           t.child_frame_id == "camera_color_optical_frame");
 }
 namespace {
-void validate_camera_tf(const geometry_msgs::msg::TransformStamped &t) {
+void validate_camera_tf(const geometry_msgs::msg::TransformStamped &t, bool stereo) {
   const auto &v = t.transform.translation;
   const auto &q = t.transform.rotation;
   const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-  if (!is_camera_internal_tf(t) || !std::isfinite(v.x) || !std::isfinite(v.y) ||
+  if (!is_camera_internal_tf(t, stereo) || !std::isfinite(v.x) || !std::isfinite(v.y) ||
       !std::isfinite(v.z) || !std::isfinite(norm) || norm < 0.9 || norm > 1.1)
     throw std::runtime_error("invalid camera internal TF");
 }
 } // namespace
-Bytes encode_camera_tf(const tf2_msgs::msg::TFMessage &m) {
-  if (m.transforms.empty() || m.transforms.size() > kCameraInternalTfCount)
+Bytes encode_camera_tf(const tf2_msgs::msg::TFMessage &m, bool stereo) {
+  if (m.transforms.empty() || m.transforms.size() > (stereo ? kStereoInternalTfCount : kCameraInternalTfCount))
     throw std::runtime_error("invalid camera TF count");
   Writer w;
   w.u8(m.transforms.size());
   std::set<std::string> children;
   for (const auto &t : m.transforms) {
-    validate_camera_tf(t);
+    validate_camera_tf(t, stereo);
     if (!children.insert(t.child_frame_id).second)
       throw std::runtime_error("duplicate camera TF child");
     w.string(t.header.frame_id);
@@ -349,10 +374,10 @@ Bytes encode_camera_tf(const tf2_msgs::msg::TFMessage &m) {
   }
   return w.data;
 }
-tf2_msgs::msg::TFMessage decode_camera_tf(const Bytes &b) {
+tf2_msgs::msg::TFMessage decode_camera_tf(const Bytes &b, bool stereo) {
   Reader r(b);
   const auto count = r.u8();
-  if (!count || count > kCameraInternalTfCount)
+  if (!count || count > (stereo ? kStereoInternalTfCount : kCameraInternalTfCount))
     throw std::runtime_error("invalid camera TF count");
   tf2_msgs::msg::TFMessage m;
   std::set<std::string> children;
@@ -362,7 +387,7 @@ tf2_msgs::msg::TFMessage decode_camera_tf(const Bytes &b) {
     t.child_frame_id = r.string();
     xyz(r, t.transform.translation);
     quat(r, t.transform.rotation);
-    validate_camera_tf(t);
+    validate_camera_tf(t, stereo);
     if (!children.insert(t.child_frame_id).second)
       throw std::runtime_error("duplicate camera TF child");
     m.transforms.push_back(std::move(t));

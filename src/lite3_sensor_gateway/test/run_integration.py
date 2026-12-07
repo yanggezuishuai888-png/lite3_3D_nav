@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Exercise two independent ROS domains without touching vendor nodes or services."""
+import csv
 import os
 from pathlib import Path
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 
 build = Path(sys.argv[1]).resolve()
 mode = sys.argv[2] if len(sys.argv) > 2 else 'wired'
@@ -13,6 +15,7 @@ blocked = mode == 'blocked'
 source_only = mode == 'source'
 logs = build / 'integration-logs'
 logs.mkdir(exist_ok=True)
+audit_dir = tempfile.TemporaryDirectory(prefix='image-audit-', dir=logs) if source_only else None
 processes = []
 files = []
 sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
@@ -28,6 +31,8 @@ def start(binary, name, domain, params):
     command = [str(build / binary), '--ros-args']
     for key, value in params.items():
         command += ['-p', '{}:={}'.format(key, value)]
+    if audit_dir is not None and binary in ('sender', 'receiver'):
+        command += ['-p', f'image_audit_file:={audit_dir.name}/{name}.csv']
     stream = open(logs / (name + '.log'), 'w')
     files.append(stream)
     process = subprocess.Popen(command, env=env, stdout=stream, stderr=subprocess.STDOUT)
@@ -70,3 +75,25 @@ finally:
             process.wait()
     for stream in files:
         stream.close()
+
+if audit_dir is not None:
+    def read_events(name):
+        with (Path(audit_dir.name) / f"{name}.csv").open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        assert all(int(row["detail"]) == 0 for row in rows if row["kind"] == "lane")
+        return [row for row in rows if row["kind"] == "event" and int(row["type"]) in (8, 9)]
+
+    sender_events, receiver_events = read_events("sender"), read_events("receiver")
+    for image_type in (8, 9):
+        stages = {}
+        for row in sender_events + receiver_events:
+            if int(row["type"]) == image_type:
+                key = row["session"], row["source_ns"], row["sequence"]
+                stages.setdefault(key, {})[row["stage"]] = int(row["mono_ns"])
+        assert any(
+            {"queued", "encoded", "send_start", "sent", "reassembly_start", "reassembled",
+             "publish_start", "decoded", "published"} <= trace.keys()
+            and trace["reassembly_start"] <= trace["reassembled"] <= trace["published"]
+            for trace in stages.values()
+        ), stages
+    audit_dir.cleanup()
