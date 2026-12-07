@@ -1325,6 +1325,12 @@ void System::SaveDebugData(const int &initIdx)
 }
 
 
+void System::EnableImuPreintegrationGuard()
+{
+    if(mSensor == IMU_STEREO)
+        mpTracker->EnableImuPreintegrationGuard();
+}
+
 int System::GetTrackingState()
 {
     unique_lock<mutex> lock(mMutexState);

@@ -164,6 +164,8 @@ public:
     void Reset(bool bLocMap = false);
     void ResetActiveMap(bool bLocMap = false);
 
+    void EnableImuPreintegrationGuard() { mbGuardImu = true; }
+
     float mMeanTrack;
     bool mbInitWith3KFs;
     double t0; // time-stamp of first read frame
@@ -225,6 +227,12 @@ protected:
 
     // Perform preintegration from last frame
     void PreintegrateIMU();
+    bool PreintegrateBracketedIMU();
+    bool ImuAvailableForTracking() const { return !mbGuardImu || mbGuardedImuValid; }
+
+    bool mbGuardImu = false;
+    bool mbGuardedImuValid = false;
+    bool mbGuardedImuGap = false;
 
     // Reset IMU biases and compute frame velocity
     void ResetFrameIMU();

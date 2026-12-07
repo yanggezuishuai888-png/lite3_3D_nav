@@ -1,6 +1,7 @@
 #include "lite3_sensor_gateway/codecs.hpp"
 #include "lite3_sensor_gateway/frame_trace.hpp"
 #include "lite3_sensor_gateway/image_audit.hpp"
+#include "lite3_sensor_gateway/imu_trace.hpp"
 #include "lite3_sensor_gateway/net.hpp"
 #include "lite3_sensor_gateway/time_sync.hpp"
 #include <array>
@@ -40,6 +41,7 @@ class Receiver : public rclcpp::Node {
   std::unique_ptr<Socket> telemetry_, images_;
   std::unique_ptr<FrameTrace> frame_trace_;
   std::unique_ptr<ImageAudit> image_audit_;
+  ImuTrace imu_trace_{"LITE3_RECEIVER_IMU_TRACE", {ImuTrace::Receive, ImuTrace::Publish}};
   sockaddr_in peer_{};
   Reassembler small_, large_;
   std::atomic<uint64_t> session_{0}, invalid_{0}, foreign_{0}, old_{0};
@@ -130,13 +132,30 @@ class Receiver : public rclcpp::Node {
            clock_status_.probe_age_ns <= clock_holdover_ns_ &&
            t - clock_status_received_ <= 1.5 && link_ready_locked(t);
   }
-  bool time_ready() const {
+  bool time_ready(const char **reason = nullptr) const {
     const auto t = steady_seconds();
     const auto steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch()).count();
     std::lock_guard<std::mutex> lock(state_mutex_);
-    return source_time_ready_locked(t) &&
-           (!require_peer_clock_for_publish_ || peer_clock_ready_locked(t, steady_ns));
+    if (!source_time_ready_locked(t)) {
+      if (reason) {
+        if (!have_clock_status_)
+          *reason = "receiver_no_clock_status";
+        else if (!clock_status_.source_qualified || clock_status_.mapping_uncertainty_ns > 2000000)
+          *reason = "receiver_source_clock_gate";
+        else if (t - clock_status_received_ > 1.5)
+          *reason = "receiver_stale_clock_status";
+        else
+          *reason = "receiver_stale_heartbeat";
+      }
+      return false;
+    }
+    if (require_peer_clock_for_publish_ && !peer_clock_ready_locked(t, steady_ns)) {
+      if (reason)
+        *reason = "receiver_peer_clock_gate";
+      return false;
+    }
+    return true;
   }
   void check_source_stamp(const Message &m, const builtin_interfaces::msg::Time &stamp) {
     if (m.env.clock != ClockDomain::System || !m.env.source_ns ||
@@ -221,11 +240,16 @@ class Receiver : public rclcpp::Node {
     }
   }
   void publish(const Message &m) {
+    const bool trace_imu = m.env.type == Type::Imu && imu_trace_.enabled();
+    const char *reason = nullptr;
     if ((m.env.type == Type::Imu || m.env.type == Type::Odom ||
          m.env.type == Type::Depth || m.env.type == Type::Color ||
          m.env.type == Type::AlignedDepth || m.env.type == Type::CameraInfo ||
          m.env.type == Type::ColorInfo || m.env.type == Type::AlignedInfo ||
-         m.env.type == Type::InfraLeftInfo || m.env.type == Type::InfraRightInfo) && !time_ready()) {
+         m.env.type == Type::InfraLeftInfo || m.env.type == Type::InfraRightInfo) &&
+        !time_ready(trace_imu ? &reason : nullptr)) {
+      if (trace_imu)
+        imu_trace_.record(ImuTrace::Publish, reason, m.env);
       if (is_image(m.env.type)) {
         image_audit_->record(ImageAudit::Publish, ImageStage::GateRejected, m.env);
         frame_trace_->record("pc_gate_rejected", m.env.type, m.env.sequence,
@@ -248,6 +272,8 @@ class Receiver : public rclcpp::Node {
         throw std::runtime_error("missing original motion timestamp");
       timestamp(v, source_time_);
       imu_->publish(v);
+      if (trace_imu)
+        imu_trace_.record(ImuTrace::Publish, "ros_published", m.env, stamp_ns(v.header.stamp));
       break;
     }
     case Type::Odom: {
@@ -512,6 +538,12 @@ class Receiver : public rclcpp::Node {
     }
     {
       std::lock_guard<std::mutex> lock(motion_queue_mutex_);
+      if (imu_trace_.enabled()) {
+        const auto queue = motion_pending_.find(Type::Imu);
+        if (queue != motion_pending_.end())
+          for (const auto &pending : queue->second)
+            imu_trace_.record(ImuTrace::Receive, "receiver_session_reset", pending.env);
+      }
       motion_pending_.clear();
     }
     {
@@ -545,6 +577,8 @@ class Receiver : public rclcpp::Node {
       auto &queue = motion_pending_[message.env.type];
       const auto limit = telemetry_queue_limits_[index];
       if (queue.size() >= limit) {
+        if (message.env.type == Type::Imu)
+          imu_trace_.record(ImuTrace::Receive, "receiver_queue_dropped", queue.front().env, queue.size());
         queue.pop_front();
         telemetry_queue_dropped_[index].fetch_add(1, std::memory_order_relaxed);
       }
@@ -776,6 +810,9 @@ class Receiver : public rclcpp::Node {
         if (image != is_image(fragment_data.env.type))
           throw std::runtime_error("wrong channel");
         const Type type = fragment_data.env.type;
+        const bool trace_imu = type == Type::Imu && imu_trace_.enabled();
+        if (trace_imu)
+          imu_trace_.record(ImuTrace::Receive, "udp_received", fragment_data.env, rxq_overflow);
         if (is_stereo_image(type) || type == Type::InfraLeftInfo ||
             type == Type::InfraRightInfo || type == Type::StereoTf) {
           if (!stereo_ir_)
@@ -785,13 +822,18 @@ class Receiver : public rclcpp::Node {
                                   type == Type::AlignedInfo)) {
           continue;
         }
-        if (!image && fragment_data.total > kChunkSize)
+        if (!image && fragment_data.total > kChunkSize) {
+          if (trace_imu)
+            imu_trace_.record(ImuTrace::Receive, "receiver_oversized", fragment_data.env);
           throw std::runtime_error("oversized telemetry");
+        }
 
         const auto current_session = session_.load(std::memory_order_acquire);
         if (!image && fragment_data.env.session != current_session) {
           if (fragment_data.env.type != Type::Heartbeat ||
               retired_.count(fragment_data.env.session)) {
+            if (trace_imu)
+              imu_trace_.record(ImuTrace::Receive, "receiver_wrong_session", fragment_data.env);
             old_.fetch_add(1, std::memory_order_relaxed);
             continue;
           }
@@ -805,11 +847,15 @@ class Receiver : public rclcpp::Node {
           continue;
         }
         if (!current_session || fragment_data.env.session != current_session) {
+          if (trace_imu)
+            imu_trace_.record(ImuTrace::Receive, "receiver_wrong_session", fragment_data.env);
           old_.fetch_add(1, std::memory_order_relaxed);
           continue;
         }
         if (is_stereo_image(type) ? obsolete_stereo_fragment(fragment_data.env) :
                                     fragment_data.env.sequence <= stream_sequence(type)) {
+          if (trace_imu)
+            imu_trace_.record(ImuTrace::Receive, "receiver_old_sequence", fragment_data.env);
           if (image && image_audit_->enabled()) {
             const auto now = ImageAudit::now_ns();
             if (large_.waiting_for(fragment_data, double(now) * 1e-9))
@@ -928,7 +974,11 @@ class Receiver : public rclcpp::Node {
       try {
         if (message.env.session == session_.load(std::memory_order_acquire))
           publish(message);
+        else if (type == Type::Imu)
+          imu_trace_.record(ImuTrace::Publish, "receiver_session_changed", message.env);
       } catch (const std::exception &) {
+        if (type == Type::Imu)
+          imu_trace_.record(ImuTrace::Publish, "decode_or_publish_failed", message.env);
         invalid_.fetch_add(1, std::memory_order_relaxed);
       }
     }

@@ -1,6 +1,7 @@
 #include "lite3_sensor_gateway/codecs.hpp"
 #include "lite3_sensor_gateway/frame_trace.hpp"
 #include "lite3_sensor_gateway/image_audit.hpp"
+#include "lite3_sensor_gateway/imu_trace.hpp"
 #include "lite3_sensor_gateway/net.hpp"
 #include "lite3_sensor_gateway/time_sync.hpp"
 #include <algorithm>
@@ -73,6 +74,7 @@ class Channel {
   uint64_t stereo_pair_sequence_ = 0;
   FrameTrace *trace_;
   ImageAudit *audit_;
+  ImuTrace *imu_trace_;
   std::array<std::atomic<uint64_t>, kTypeSlots> received_by_type_{}, sent_by_type_{},
       overwritten_by_type_{}, dropped_by_type_{}, failed_by_type_{};
   std::array<std::atomic<uint64_t>, kTypeSlots> encoded_bytes_by_type_{},
@@ -136,10 +138,12 @@ class Channel {
         size_t submitted = 0;
         uint64_t retries = 0;
         int last_errno = 0;
+        int final_error = 0;
         bool complete = true;
         for (const auto &packet : packets) {
           if (!running_) {
             complete = false;
+            final_error = ECANCELED;
             break;
           }
           bool delivered = false;
@@ -160,6 +164,7 @@ class Channel {
             std::this_thread::sleep_for(std::chrono::microseconds(100));
           }
           if (!delivered) {
+            final_error = send_error;
             if (audit_)
               audit_->record(ImageAudit::Send, ImageStage::SendFailed, job.env,
                              send_error, wire_fragment_index(packet));
@@ -215,6 +220,9 @@ class Channel {
         if (audit_ && retries)
           audit_->record(ImageAudit::Send, ImageStage::SendRetries, job.env,
                          retries, last_errno);
+        if (imu_trace_ && job.env.type == Type::Imu)
+          imu_trace_->record(ImuTrace::Send, complete ? "udp_sent" : "udp_send_failed",
+                             job.env, final_error, retries);
         if (complete) {
           if (trace_ && is_image(job.env.type))
             trace_->record("sender_udp_sent", job.env.type, job.env.sequence,
@@ -232,6 +240,8 @@ class Channel {
                       ImageAudit::Lane lane, ImageStage stage) {
     if (audit_)
       audit_->record(lane, stage, env);
+    if (imu_trace_ && env.type == Type::Imu)
+      imu_trace_->record(ImuTrace::Send, "encode_or_fragment_failed", env);
     ++errors;
     ++failed_by_type_[static_cast<uint8_t>(env.type)];
     if (trace_ && is_image(env.type))
@@ -350,9 +360,10 @@ public:
   Channel(const std::string &bind, const std::string &peer, int port, bool compress, bool fec,
           double mbps,
           FrameTrace *trace = nullptr, size_t imu_fifo_depth = 1, size_t odom_fifo_depth = 1,
-          bool pair_pipeline = false, ImageAudit *audit = nullptr)
+          bool pair_pipeline = false, ImageAudit *audit = nullptr, ImuTrace *imu_trace = nullptr)
       : socket_(bind, 0), destination_(address(peer, port)), compress_(compress),
-        fec_(fec), bytes_per_second_(mbps * 1e6 / 8), trace_(trace), audit_(audit) {
+        fec_(fec), bytes_per_second_(mbps * 1e6 / 8), trace_(trace), audit_(audit),
+        imu_trace_(imu_trace) {
     queue_limits_.fill(1);
     queue_limits_[static_cast<uint8_t>(Type::Imu)] = imu_fifo_depth;
     queue_limits_[static_cast<uint8_t>(Type::Odom)] = odom_fifo_depth;
@@ -450,6 +461,12 @@ public:
       audit_->record(ImageAudit::Input, ImageStage::Queued, job.env);
     auto &queue = pending_[job.env.type];
     const auto limit = queue_limits_[index];
+    const bool trace_imu = imu_trace_ && job.env.type == Type::Imu;
+    if (trace_imu) {
+      imu_trace_->record(ImuTrace::Input, "sender_queued", job.env, queue.size());
+      if (queue.size() >= limit)
+        imu_trace_->record(ImuTrace::Input, "sender_queue_dropped", queue.front().env, queue.size());
+    }
     if (limit == 1 && !queue.empty()) {
       ++overwritten;
       ++overwritten_by_type_[index];
@@ -522,6 +539,7 @@ class Sender : public rclcpp::Node {
   std::map<std::string, geometry_msgs::msg::TransformStamped> camera_transforms_;
   std::unique_ptr<FrameTrace> frame_trace_;
   std::unique_ptr<ImageAudit> image_audit_;
+  ImuTrace imu_trace_{"LITE3_SENDER_IMU_TRACE", {ImuTrace::Input, ImuTrace::Send}};
   std::unique_ptr<Channel> telemetry_, images_;
   ClockDomain clock_parameter(const char *name, int value) {
     int v = declare_parameter<int>(name, value);
@@ -638,9 +656,18 @@ class Sender : public rclcpp::Node {
     }
     return peer_qualified;
   }
-  bool time_ready() {
-    return source_time_ready() &&
-           (!require_peer_clock_for_publish_ || peer_time_ready());
+  bool time_ready(const char **reason = nullptr) {
+    if (!source_time_ready()) {
+      if (reason)
+        *reason = "sender_source_clock_gate";
+      return false;
+    }
+    if (require_peer_clock_for_publish_ && !peer_time_ready()) {
+      if (reason)
+        *reason = "sender_peer_clock_gate";
+      return false;
+    }
+    return true;
   }
   bool camera_stamp_valid(uint64_t stamp) const {
     const auto wall = system_ns();
@@ -856,13 +883,21 @@ class Sender : public rclcpp::Node {
     }
   }
   template <class M> void queue_motion(Type type, typename M::ConstSharedPtr m) {
-    if (!time_ready())
+    const bool trace = type == Type::Imu && imu_trace_.enabled();
+    const char *reason = nullptr;
+    if (!time_ready(trace ? &reason : nullptr)) {
+      if (trace)
+        imu_trace_.record(ImuTrace::Input, reason, session_, 0, stamp_ns(m->header.stamp), 0);
       return;
+    }
     const auto raw = stamp_ns(m->header.stamp);
     const auto steady = motion_stamp_clock_.now().nanoseconds();
     uint64_t mapped;
-    if (!mapper_.convert(raw, steady, mapped))
+    if (!mapper_.convert(raw, steady, mapped)) {
+      if (trace)
+        imu_trace_.record(ImuTrace::Input, "sender_stamp_rejected", session_, 0, raw, 0);
       return;
+    }
     auto copy = *m;
     copy.header.stamp = rclcpp::Time(mapped, RCL_SYSTEM_TIME);
     queue(type, mapped, ClockDomain::System, [copy] { return encode(copy); }, raw);
@@ -944,7 +979,8 @@ public:
         std::initializer_list<ImageAudit::Lane>{ImageAudit::Input, ImageAudit::Encode, ImageAudit::Send});
     telemetry_.reset(new Channel(bind, peer, tp, false, false, 0, nullptr,
                                  static_cast<size_t>(imu_fifo_depth_),
-                                 static_cast<size_t>(odom_fifo_depth_)));
+                                 static_cast<size_t>(odom_fifo_depth_), false, nullptr,
+                                 imu_trace_.enabled() ? &imu_trace_ : nullptr));
     probe_.reset(new Socket(bind, 0));
     probe_peer_ = address(peer, tp);
     images_.reset(new Channel(bind, peer, ip,

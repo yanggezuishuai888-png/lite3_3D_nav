@@ -2,7 +2,8 @@
 
 _lite3_receiver_run() {
   local script_dir workspace time_mode_file time_mode profile_root receiver_config command_config
-  local camera_mode=rgbd stereo_install="" package_dir
+  local camera_mode=rgbd stereo_install="" package_dir audit_dir
+  local -x LITE3_IMAGE_AUDIT_FILE="${LITE3_IMAGE_AUDIT_FILE:-}"
   if [[ "${1:-}" == --camera ]]; then
     camera_mode="${2:-}"
     shift 2 || return 2
@@ -33,7 +34,7 @@ _lite3_receiver_run() {
       printf 'Stereo IR currently has a wireless-source gateway profile.\n' >&2
       return 2
     fi
-    stereo_install="${LITE3_STEREO_INSTALL:-${workspace}/build/stereo-ir/install}"
+    stereo_install="${LITE3_STEREO_INSTALL:-${workspace}/build/stereo-ir-current}"
     package_dir="${stereo_install}/lite3_sensor_gateway"
     receiver_config="${package_dir}/share/lite3_sensor_gateway/config/profiles/wireless-source-stereo-ir/receiver.yaml"
     if [[ ! -r "${stereo_install}/local_setup.bash" ||
@@ -65,6 +66,17 @@ _lite3_receiver_run() {
       return 1
     fi
     rm -f -- "${pid_file}"
+  fi
+
+  if [[ "${camera_mode}" == stereo-ir && -z "${LITE3_IMAGE_AUDIT_FILE}" &&
+        "${LITE3_IMAGE_AUDIT:-1}" != 0 ]]; then
+    audit_dir="${workspace}/log/image-audit"
+    mkdir -p -- "${audit_dir}" || return 1
+    audit_dir="$(mktemp -d "${audit_dir}/receiver.XXXXXX")" || return 1
+    LITE3_IMAGE_AUDIT_FILE="${audit_dir}/receiver-image.csv"
+  fi
+  if [[ -n "${LITE3_IMAGE_AUDIT_FILE}" ]]; then
+    printf 'Image audit CSV (written on shutdown): %s\n' "${LITE3_IMAGE_AUDIT_FILE}"
   fi
 
   rm -f -- "${pid_file}"

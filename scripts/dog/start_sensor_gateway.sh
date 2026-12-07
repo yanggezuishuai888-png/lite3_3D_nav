@@ -155,7 +155,7 @@ if [[ "${camera_mode}" == stereo-ir ]]; then
     echo "Stereo IR currently has a wireless-source gateway profile." >&2
     exit 2
   fi
-  stereo_install="${LITE3_STEREO_INSTALL:-${workspace}/build/stereo-ir/install}"
+  stereo_install="${LITE3_STEREO_INSTALL:-${workspace}/build/stereo-ir-current}"
   stereo_setup="${stereo_install}/local_setup.bash"
   package_dir="${stereo_install}/lite3_sensor_gateway"
   sender_config="${package_dir}/share/lite3_sensor_gateway/config/profiles/wireless-source-stereo-ir/sender.yaml"
@@ -172,6 +172,7 @@ fi
 launch_args=("$@")
 has_sender_config=false
 has_command_config=false
+has_imu_topic=false
 for arg in "${launch_args[@]}"; do
   case "${arg}" in
     config:=*)
@@ -182,6 +183,7 @@ for arg in "${launch_args[@]}"; do
       has_sender_config=true
       ;;
     command_config:=*) has_command_config=true ;;
+    imu_topic:=*) has_imu_topic=true ;;
   esac
 done
 if [[ "${has_sender_config}" == false ]]; then
@@ -189,6 +191,26 @@ if [[ "${has_sender_config}" == false ]]; then
 fi
 if [[ "${has_command_config}" == false ]]; then
   launch_args+=("command_config:=${command_config}")
+fi
+if [[ "${camera_mode}" == stereo-ir && -z "${LITE3_STEREO_INSTALL:-}" &&
+      "${has_imu_topic}" == false ]]; then
+  clock_override=/run/systemd/system/transfer_ros2.service.d/92-lite3-board-imu-clock.conf
+  if ! grep -Fxq 'Environment=LITE3_IMU_BOARD_CLOCK=1' "${clock_override}" 2>/dev/null ||
+     ! systemctl is-active --quiet transfer_ros2.service; then
+    echo 'Corrected IMU is required. Enable it with switch_transfer.sh before starting stereo-ir.' >&2
+    exit 1
+  fi
+  launch_args+=("imu_topic:=/imu/data_corrected")
+fi
+if [[ "${camera_mode}" == stereo-ir && -z "${LITE3_IMAGE_AUDIT_FILE:-}" &&
+      "${LITE3_IMAGE_AUDIT:-1}" != 0 ]]; then
+  audit_dir="${workspace}/log/image-audit"
+  mkdir -p -- "${audit_dir}"
+  audit_dir="$(mktemp -d "${audit_dir}/sender.XXXXXX")"
+  export LITE3_IMAGE_AUDIT_FILE="${audit_dir}/sender-image.csv"
+fi
+if [[ -n "${LITE3_IMAGE_AUDIT_FILE:-}" ]]; then
+  printf 'Image audit CSV (written on shutdown): %s\n' "${LITE3_IMAGE_AUDIT_FILE}"
 fi
 echo "Gateway time mode: ${time_mode}, camera mode: ${camera_mode}"
 

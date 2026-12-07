@@ -1618,11 +1618,96 @@ Sophus::SE3f Tracking::GrabImageMonocular(const cv::Mat &im, const double &times
 void Tracking::GrabImuData(const IMU::Point &imuMeasurement)
 {
     unique_lock<mutex> lock(mMutexImuQueue);
+    if (mbGuardImu)
+    {
+        constexpr double minImuSeparation = 1e-5;
+        if (!std::isfinite(imuMeasurement.t) || !imuMeasurement.a.allFinite() ||
+            !imuMeasurement.w.allFinite() ||
+            (!mlQueueImuData.empty() && imuMeasurement.t - mlQueueImuData.back().t < minImuSeparation))
+        {
+            cout << "IMU guard discarded sample at " << std::fixed << std::setprecision(9)
+                 << imuMeasurement.t << std::defaultfloat << endl;
+            return;
+        }
+    }
     mlQueueImuData.push_back(imuMeasurement);
+}
+
+bool Tracking::PreintegrateBracketedIMU()
+{
+    if(!mCurrentFrame.mpPrevFrame || !mpImuPreintegratedFromLastKF)
+        return false;
+
+    const double begin = mCurrentFrame.mpPrevFrame->mTimeStamp;
+    const double end = mCurrentFrame.mTimeStamp;
+    constexpr double maxImuGap = 0.050;
+    if(!(end > begin))
+        return false;
+
+    struct Step
+    {
+        Eigen::Vector3f acceleration;
+        Eigen::Vector3f angularVelocity;
+        float dt;
+    };
+    vector<Step> steps;
+    {
+        unique_lock<mutex> lock(mMutexImuQueue);
+        // Retain the sample immediately before the image for interpolation,
+        // and retain the last bracket so the next frame can reuse it.
+        while(mlQueueImuData.size() >= 2 && std::next(mlQueueImuData.begin())->t <= begin)
+            mlQueueImuData.pop_front();
+        if(mlQueueImuData.size() < 2 || mlQueueImuData.front().t > begin ||
+           mlQueueImuData.back().t < end)
+            return false;
+
+        auto left = mlQueueImuData.begin();
+        for(auto right = std::next(left); right != mlQueueImuData.end(); ++right, ++left)
+        {
+            const double span = right->t - left->t;
+            if(span <= 0.0 || span > maxImuGap)
+                return false;
+            const double from = std::max(begin, left->t);
+            const double to = std::min(end, right->t);
+            const float fraction = static_cast<float>(((from - left->t) + (to - left->t)) / (2.0 * span));
+            steps.push_back({left->a + fraction * (right->a - left->a),
+                             left->w + fraction * (right->w - left->w),
+                             static_cast<float>(to - from)});
+            if(to >= end)
+                break;
+        }
+    }
+
+    // After an invalid span, validate that coverage returned without
+    // extending the old keyframe's inertial chain across the gap.
+    if(mbGuardedImuGap)
+        return true;
+
+    // Commit only after the complete frame interval has been validated.
+    auto *frameIntegration = new IMU::Preintegrated(mLastFrame.mImuBias, mCurrentFrame.mImuCalib);
+    for(const auto &step : steps)
+    {
+        frameIntegration->IntegrateNewMeasurement(step.acceleration, step.angularVelocity, step.dt);
+        mpImuPreintegratedFromLastKF->IntegrateNewMeasurement(step.acceleration, step.angularVelocity, step.dt);
+    }
+    mCurrentFrame.mpImuPreintegratedFrame = frameIntegration;
+    mCurrentFrame.mpImuPreintegrated = mpImuPreintegratedFromLastKF;
+    mCurrentFrame.mpLastKeyFrame = mpLastKeyFrame;
+    return true;
 }
 
 void Tracking::PreintegrateIMU()
 {
+    if(mbGuardImu)
+    {
+        mCurrentFrame.mpLastKeyFrame = mpLastKeyFrame;
+        mbGuardedImuValid = PreintegrateBracketedIMU();
+        if(!mbGuardedImuValid && mCurrentFrame.mpPrevFrame && !mbGuardedImuGap)
+            cout << "IMU guard: no valid coverage ending at " << std::fixed << std::setprecision(9)
+                 << mCurrentFrame.mTimeStamp << std::defaultfloat << endl;
+        mCurrentFrame.setIntegrated();
+        return;
+    }
 
     if(!mCurrentFrame.mpPrevFrame)
     {
@@ -1737,6 +1822,8 @@ void Tracking::PreintegrateIMU()
 
 bool Tracking::PredictStateIMU()
 {
+    if(!ImuAvailableForTracking())
+        return false;
     if(!mCurrentFrame.mpPrevFrame)
     {
         Verbose::PrintMess("No last frame", Verbose::VERBOSITY_NORMAL);
@@ -1825,7 +1912,7 @@ void Tracking::Track()
             CreateMapInAtlas();
             return;
         }
-        else if(mCurrentFrame.mTimeStamp>mLastFrame.mTimeStamp+1.0)
+        else if(!mbGuardImu && mCurrentFrame.mTimeStamp>mLastFrame.mTimeStamp+1.0)
         {
             // cout << mCurrentFrame.mTimeStamp << ", " << mLastFrame.mTimeStamp << endl;
             // cout << "id last: " << mLastFrame.mnId << "    id curr: " << mCurrentFrame.mnId << endl;
@@ -1859,14 +1946,16 @@ void Tracking::Track()
     if ((mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD) && mpLastKeyFrame)
         mCurrentFrame.SetNewBias(mpLastKeyFrame->GetImuBias());
 
-    if(mState==NO_IMAGES_YET)
+    const bool firstImage = mState == NO_IMAGES_YET;
+    if(firstImage)
     {
         mState = NOT_INITIALIZED;
     }
 
     mLastProcessedState=mState;
 
-    if ((mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD) && !mbCreatedMap)
+    if ((mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD) &&
+        !mbCreatedMap && (!mbGuardImu || !firstImage))
     {
 #ifdef REGISTER_TIMES
         std::chrono::steady_clock::time_point time_StartPreIMU = std::chrono::steady_clock::now();
@@ -1881,6 +1970,21 @@ void Tracking::Track()
 
     }
     mbCreatedMap = false;
+    if(mbGuardImu && mState >= OK)
+    {
+        if(!mbGuardedImuValid)
+            mbGuardedImuGap = true;
+        else if(mbGuardedImuGap)
+        {
+            // A missing span splits the inertial chain. Keep the old map and
+            // let the Atlas recover it via the usual place recognition path.
+            cout << "IMU guard: valid coverage resumed; starting a new inertial map" << endl;
+            CreateMapInAtlas();
+            return;
+        }
+        if(mbGuardedImuGap && mState == LOST)
+            mState = RECENTLY_LOST;
+    }
 
     // Get Map Mutex -> Map cannot be changed
     unique_lock<mutex> lock(pCurrentMap->mMutexMapUpdate);
@@ -1942,7 +2046,8 @@ void Tracking::Track()
                 // Local Mapping might have changed some MapPoints tracked in last frame
                 CheckReplacedInLastFrame();
 
-                if((!mbVelocity && !pCurrentMap->isImuInitialized()) || mCurrentFrame.mnId<mnLastRelocFrameId+2)
+                if((!mbVelocity && (!pCurrentMap->isImuInitialized() || !ImuAvailableForTracking())) ||
+                    mCurrentFrame.mnId<mnLastRelocFrameId+2)
                 {
                     Verbose::PrintMess("TRACK: Track with respect to the reference KF ", Verbose::VERBOSITY_DEBUG);
                     bOK = TrackReferenceKeyFrame();
@@ -1985,12 +2090,15 @@ void Tracking::Track()
                     bOK = true;
                     if((mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD))
                     {
-                        if(pCurrentMap->isImuInitialized())
+                        if(!ImuAvailableForTracking())
+                            bOK = (mbVelocity && TrackWithMotionModel()) || Relocalization();
+                        else if(pCurrentMap->isImuInitialized())
                             PredictStateIMU();
                         else
                             bOK = false;
 
-                        if (mCurrentFrame.mTimeStamp-mTimeStampLost>time_recently_lost)
+                        if (mCurrentFrame.mTimeStamp-mTimeStampLost>time_recently_lost &&
+                            (ImuAvailableForTracking() || !bOK))
                         {
                             mState = LOST;
                             Verbose::PrintMess("Track Lost...", Verbose::VERBOSITY_NORMAL);
@@ -2146,7 +2254,7 @@ void Tracking::Track()
             if (mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD)
             {
                 Verbose::PrintMess("Track lost for less than one second...", Verbose::VERBOSITY_NORMAL);
-                if(!pCurrentMap->isImuInitialized() || !pCurrentMap->GetIniertialBA2())
+                if(!mbGuardedImuGap && (!pCurrentMap->isImuInitialized() || !pCurrentMap->GetIniertialBA2()))
                 {
                     cout << "IMU is not or recently initialized. Reseting active map..." << endl;
                     mpSystem->ResetActiveMap();
@@ -2164,7 +2272,7 @@ void Tracking::Track()
         }
 
         // Save frame if recent relocalization, since they are used for IMU reset (as we are making copy, it shluld be once mCurrFrame is completely modified)
-        if((mCurrentFrame.mnId<(mnLastRelocFrameId+mnFramesToResetIMU)) && (mCurrentFrame.mnId > mnFramesToResetIMU) &&
+        if(ImuAvailableForTracking() && (mCurrentFrame.mnId<(mnLastRelocFrameId+mnFramesToResetIMU)) && (mCurrentFrame.mnId > mnFramesToResetIMU) &&
            (mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD) && pCurrentMap->isImuInitialized())
         {
             // TODO check this situation
@@ -2245,7 +2353,7 @@ void Tracking::Track()
 
             // Check if we need to insert a new keyframe
             // if(bNeedKF && bOK)
-            if(bNeedKF && (bOK || (mInsertKFsLost && mState==RECENTLY_LOST &&
+            if(bNeedKF && ImuAvailableForTracking() && (bOK || (mInsertKFsLost && mState==RECENTLY_LOST &&
                                    (mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD))))
                 CreateNewKeyFrame();
 
@@ -2267,8 +2375,9 @@ void Tracking::Track()
             }
         }
 
-        // Reset if the camera get lost soon after initialization
-        if(mState==LOST)
+        // Reset if the camera get lost soon after initialization.
+        // During a sensor outage retain the map and keep trying visual recovery.
+        if(mState==LOST && !mbGuardedImuGap)
         {
             if(pCurrentMap->KeyFramesInMap()<=10)
             {
@@ -2338,7 +2447,8 @@ void Tracking::StereoInitialization()
     {
         if (mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD)
         {
-            if (!mCurrentFrame.mpImuPreintegrated || !mLastFrame.mpImuPreintegrated)
+            if (!mCurrentFrame.mpImuPreintegrated || !mLastFrame.mpImuPreintegrated ||
+                !mCurrentFrame.mpImuPreintegratedFrame || !mLastFrame.mpImuPreintegratedFrame)
             {
                 cout << "not IMU meas" << endl;
                 return;
@@ -2661,6 +2771,7 @@ void Tracking::CreateInitialMapMonocular()
 
 void Tracking::CreateMapInAtlas()
 {
+    mbGuardedImuValid = mbGuardedImuGap = false;
     mnLastInitFrameId = mCurrentFrame.mnId;
     mpAtlas->CreateNewMap();
     if (mSensor==System::IMU_STEREO || mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_RGBD)
@@ -2859,7 +2970,8 @@ bool Tracking::TrackWithMotionModel()
     // Create "visual odometry" points if in Localization Mode
     UpdateLastFrame();
 
-    if (mpAtlas->isImuInitialized() && (mCurrentFrame.mnId>mnLastRelocFrameId+mnFramesToResetIMU))
+    if (ImuAvailableForTracking() && mpAtlas->isImuInitialized() &&
+        (mCurrentFrame.mnId>mnLastRelocFrameId+mnFramesToResetIMU))
     {
         // Predict state with IMU if it is initialized and it doesnt need reset
         PredictStateIMU();
@@ -2899,7 +3011,8 @@ bool Tracking::TrackWithMotionModel()
     if(nmatches<20)
     {
         Verbose::PrintMess("Not enough matches!!", Verbose::VERBOSITY_NORMAL);
-        if (mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD)
+        if (ImuAvailableForTracking() &&
+            (mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD))
             return true;
         else
             return false;
@@ -2940,7 +3053,8 @@ bool Tracking::TrackWithMotionModel()
         return nmatches>20;
     }
 
-    if (mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD)
+    if (ImuAvailableForTracking() &&
+        (mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD))
         return true;
     else
         return nmatchesMap>=10;
@@ -2967,7 +3081,7 @@ bool Tracking::TrackLocalMap()
         }
 
     int inliers;
-    if (!mpAtlas->isImuInitialized())
+    if (!ImuAvailableForTracking() || !mpAtlas->isImuInitialized())
         Optimizer::PoseOptimization(&mCurrentFrame);
     else
     {
@@ -3778,6 +3892,7 @@ bool Tracking::Relocalization()
 
 void Tracking::Reset(bool bLocMap)
 {
+    mbGuardedImuValid = mbGuardedImuGap = false;
     Verbose::PrintMess("System Reseting", Verbose::VERBOSITY_NORMAL);
 
     if(mpViewer)
@@ -3839,6 +3954,7 @@ void Tracking::Reset(bool bLocMap)
 
 void Tracking::ResetActiveMap(bool bLocMap)
 {
+    mbGuardedImuValid = mbGuardedImuGap = false;
     Verbose::PrintMess("Active map Reseting", Verbose::VERBOSITY_NORMAL);
     if(mpViewer)
     {
@@ -4014,6 +4130,8 @@ void Tracking::UpdateFrameIMU(const float s, const IMU::Bias &b, KeyFrame* pCurr
     }
 
 
+    if(mbGuardImu && (!mLastFrame.mpImuPreintegrated || !mLastFrame.mpLastKeyFrame))
+        return;
     if(mLastFrame.mnId == mLastFrame.mpLastKeyFrame->mnFrameId)
     {
         mLastFrame.SetImuPoseVelocity(mLastFrame.mpLastKeyFrame->GetImuRotation(),

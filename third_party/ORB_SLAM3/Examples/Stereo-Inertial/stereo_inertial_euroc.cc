@@ -41,13 +41,23 @@ void LoadIMU(const string &strImuPath, vector<double> &vTimeStamps, vector<cv::P
 
 int main(int argc, char **argv)
 {
-    const bool useViewer = argc > 1 && string(argv[argc - 1]) == "--viewer";
-    if(useViewer)
+    bool useViewer = false;
+    bool guardedImu = false;
+    while(argc > 1)
+    {
+        const string option(argv[argc - 1]);
+        if(option == "--viewer")
+            useViewer = true;
+        else if(option == "--imu-guard")
+            guardedImu = true;
+        else
+            break;
         --argc;
+    }
     if(argc < 5)
     {
         cerr << endl << "Usage: ./stereo_inertial_euroc vocabulary settings sequence timestamps"
-             << " [additional sequence/timestamps pairs] [trajectory_name] [--viewer]" << endl;
+             << " [additional sequence/timestamps pairs] [trajectory_name] [--viewer] [--imu-guard]" << endl;
         return 1;
     }
 
@@ -112,9 +122,9 @@ int main(int argc, char **argv)
 
         // Find first imu to be considered, supposing imu measurements start first
 
-        while(vTimestampsImu[seq][first_imu[seq]]<=vTimestampsCam[seq][0])
+        while(first_imu[seq] + 1 < nImu[seq] &&
+              vTimestampsImu[seq][first_imu[seq] + 1] <= vTimestampsCam[seq][0])
             first_imu[seq]++;
-        first_imu[seq]--; // first imu measurement to be considered
     }
 
     // Read rectification parameters
@@ -134,6 +144,8 @@ int main(int argc, char **argv)
 
     // Create SLAM system. It initializes all system threads and gets ready to process frames.
     ORB_SLAM3::System SLAM(argv[1],argv[2],ORB_SLAM3::System::IMU_STEREO, useViewer);
+    if(guardedImu)
+        SLAM.EnableImuPreintegrationGuard();
 
     cv::Mat imLeft, imRight;
     for (seq = 0; seq<num_seq; seq++)
@@ -170,14 +182,22 @@ int main(int argc, char **argv)
             // Load imu measurements from previous frame
             vImuMeas.clear();
 
-            if(ni>0)
-                while(vTimestampsImu[seq][first_imu[seq]]<=vTimestampsCam[seq][ni]) // while(vTimestampsImu[first_imu]<=vTimestampsCam[ni])
+            if(guardedImu || ni > 0)
+            {
+                auto &nextImu = first_imu[seq];
+                while(nextImu < nImu[seq])
                 {
-                    vImuMeas.push_back(ORB_SLAM3::IMU::Point(vAcc[seq][first_imu[seq]].x,vAcc[seq][first_imu[seq]].y,vAcc[seq][first_imu[seq]].z,
-                                                             vGyro[seq][first_imu[seq]].x,vGyro[seq][first_imu[seq]].y,vGyro[seq][first_imu[seq]].z,
-                                                             vTimestampsImu[seq][first_imu[seq]]));
-                    first_imu[seq]++;
+                    const double imuTime = vTimestampsImu[seq][nextImu];
+                    if(imuTime > tframe && !guardedImu)
+                        break;
+                    vImuMeas.emplace_back(vAcc[seq][nextImu], vGyro[seq][nextImu], imuTime);
+                    ++nextImu;
+                    // Supply one sample beyond the image, exactly once. The
+                    // tracker retains it for the subsequent frame interval.
+                    if(imuTime > tframe)
+                        break;
                 }
+            }
 
     #ifdef COMPILEDWITHC11
             std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
