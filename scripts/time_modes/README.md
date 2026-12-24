@@ -2,6 +2,12 @@
 
 The deployment has two explicit modes. Do not mix their services.
 
+## Contents
+
+- [Wired PTP](#wired-ptp)
+- [Wireless source time](#wireless-source)
+- [Inspect or change modes](#inspect-or-change-modes)
+
 ## `wired-ptp`
 
 - PC: Chrony disciplines `CLOCK_REALTIME`; `lite3-phc2sys-pc` disciplines the
@@ -24,6 +30,8 @@ The deployment has two explicit modes. Do not mix their services.
 - Camera and transfer services start independently of PTP bootstrap.
 - Sensor publication requires only local source-time qualification.
 - Command freshness uses session/sequence and the dog-local steady watchdog.
+
+## Inspect or change modes
 
 `/etc/lite3/time-mode` records the selected mode on each host. The mode scripts
 are intentionally separate because each host has different services:

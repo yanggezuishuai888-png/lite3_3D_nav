@@ -1,5 +1,16 @@
 # Lite3 建图 IMU 时间校正
 
+## 内容索引
+
+- [校正方法](#校正方法)
+- [隔离构建](#隔离构建)
+- [试验切换与回滚](#试验切换与回滚)
+- [IMU 链路打点](#imu-链路打点)
+- [日常双目启动与图像打点](#日常双目启动与图像打点)
+- [验证](#验证)
+
+## 校正方法
+
 `patch_transfer.py` 用于构建狗端的隔离版 `jetson2motion`。它接入 IMU 报文的板端毫秒计数和 Jetson 内核收包时间。在线估计使用 2 秒分窗的低分位到达样本，等获得两个有效窗口后才开始发布。拟合按较长的历史估计频率，偏移修正渐进应用。原来的 `/imu/data` 仍按现有方式发布。校正流在本机单调时间轴打戳，由 Sender 继续转换到相机使用的时间轴。
 
 校正流保留板端长间隔。遇到同一板端计数时，实验版保留先到的一条并记录舍弃。晚到的数据不会把当前计数拉回去。可确认的回绕持续换算。连续出现的异常计数序列被视为新的时间段并重新预热。无线接收端继续在 `/lite3/imu/data` 发布 Sender 选中的一路。切换不增加第二条无线 IMU 流。
@@ -76,6 +87,8 @@ LITE3_STEREO_INSTALL="$HOME/ros2_ws/build/<构建目录>/install" \
 ## 日常双目启动与图像打点
 
 两端的正式脚本在双目模式下使用各自工作区的 `build/stereo-ir-current` 安装入口。狗端的默认双目构建订阅 `/imu/data_corrected`。狗端整机重启后，先按上文启用校正话题。
+
+当前狗端部署的校正构建在 `$HOME/workspace/lite3-imu-trace.Dmx0DG`。在狗端执行 `sudo bash "$HOME/workspace/lite3-imu-trace.Dmx0DG/switch_transfer.sh" status` 检查，狗保持静止且校正尚未启用时，将 `status` 换为 `enable`。需要同时记录运动板打点时用 `enable --trace`。
 
 ```bash
 # PC

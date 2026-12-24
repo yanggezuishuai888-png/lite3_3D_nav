@@ -6,7 +6,6 @@ Panels:
       Expanded:
         - /Global Options1
         - /Status1
-        - /TF1
         - /TF1/Frames1
         - /Image1
         - /Image1/Topic1
@@ -127,49 +126,21 @@ Visualization Manager:
       Frame Timeout: 15
       Frames:
         All Enabled: false
-        D435I_LINK:
-          Value: false
-        FL_FOOT:
-          Value: false
-        FL_SHANK:
-          Value: false
-        FR_FOOT:
-          Value: false
-        FR_SHANK:
-          Value: false
-        HL_FOOT:
-          Value: false
-        HL_SHANK:
-          Value: false
-        HR_FOOT:
-          Value: false
-        HR_SHANK:
-          Value: false
-        TORSO:
-          Value: false
         base_link:
           Value: true
-        calib_datum:
-          Value: false
-        camera_aligned_depth_to_color_frame:
-          Value: false
-        camera_color_frame:
-          Value: false
-        camera_color_optical_frame:
-          Value: false
-        camera_depth_frame:
-          Value: false
-        camera_depth_optical_frame:
-          Value: false
-        camera_link:
-          Value: false
-        ekf_odom:
+        camera_infra1_frame:
           Value: true
-        imu_link:
+        camera_infra1_optical_frame:
+          Value: true
+        camera_infra2_frame:
+          Value: true
+        camera_infra2_optical_frame:
+          Value: true
+        camera_link:
           Value: false
         map:
           Value: true
-        vo:
+        stereo_odom:
           Value: true
       Marker Scale: 5
       Name: TF
@@ -178,24 +149,9 @@ Visualization Manager:
       Show Names: true
       Tree:
         map:
-          vo:
-            ekf_odom:
-              base_link:
-                TORSO:
-                  D435I_LINK:
-                    camera_link:
-                      camera_aligned_depth_to_color_frame:
-                        camera_color_optical_frame:
-                          {}
-                      camera_color_frame:
-                        {}
-                      camera_depth_frame:
-                        camera_depth_optical_frame:
-                          {}
-                calib_datum:
-                  {}
-                imu_link:
-                  {}
+          stereo_odom:
+            base_link:
+              {}
       Update Interval: 0
       Value: true
     - Alpha: 0.699999988079071
@@ -299,7 +255,7 @@ Visualization Manager:
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Best Effort
-        Value: /lite3/camera/color/image_raw
+        Value: /lite3/camera/infra1/image_rect_raw
       Value: true
   Enabled: true
   Global Options:
@@ -347,25 +303,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 11.223719596862793
+      Distance: 18.355709075927734
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 24.827058792114258
-        Y: 13.155656814575195
-        Z: -3.0548079013824463
+        X: 22.226491928100586
+        Y: 8.627400398254395
+        Z: -2.840636730194092
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 1.3697965145111084
+      Pitch: 1.4697964191436768
       Target Frame: map
       Value: Orbit (rviz_default_plugins)
-      Yaw: 0.3392655849456787
+      Yaw: 4.622425556182861
     Saved: ~
 Window Geometry:
   Displays:

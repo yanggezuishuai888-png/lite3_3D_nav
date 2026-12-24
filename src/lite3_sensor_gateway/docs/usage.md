@@ -1,4 +1,6 @@
-# 第一阶段：只读传感器网关
+# Lite3 传感器网关使用手册
+
+当前日常流程见 [双目采集与录包](../../../scripts/Explanation.md#stereo-bringup)。下方第一阶段各节保留只读 RGB-D 部署的历史基线，双目部署及回滚见 [双 IR 无线收发](#双-ir-无线收发)。
 
 目标：保留 Lite3 本机 Foxy 和厂家程序，PC 使用 Jazzy、独立 ROS 域，通过明确的 UDP 协议接收传感器。此阶段完成数据接收、检查和记录，不接入 Nav2 控制，不代表已经具备可靠建图定位条件。
 
@@ -176,7 +178,7 @@ colcon test-result --verbose
 
 ## sender 启动出现 exit code -11
 
-本设备曾因 PC 残留的域 0 Jazzy CLI daemon 发现流量，在 Foxy CycloneDDS 初始化期间段错误。PC 接收节点在域 74 并不代表其他 PC 进程也已离开域 0。详见 [定位与跨机测试记录](dds_crash_smoke.md)。
+本设备曾因 PC 残留的域 0 Jazzy CLI daemon 发现流量，在 Foxy CycloneDDS 初始化期间段错误。PC 接收节点处于域 74 时，仍要检查其他 PC 进程是否留在域 0。
 
 PC 检查 `pgrep -af ros2-daemon`；确认残留域 0 daemon 后，可用 `ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp ros2 daemon stop` 精确停止它。后续每个 ROS 终端先加载 PC 域 74 环境。不要因此关闭正常的域 74 UDP 接收节点，也不要未经检查替换 DDS 或修改厂家服务。
 
@@ -230,16 +232,7 @@ cd ~/ros2_ws
 bash scripts/run_receiver.sh --camera stereo-ir
 ```
 
-另开一个 PC 终端录包。默认 MCAP，Ctrl+C 停止并完成索引。180 秒的左右解码图像约占 1.66 GB，另预留遥测和文件开销。
-
-```bash
-cd ~/ros2_ws
-bash scripts/record_stereo_gateway.sh "$HOME/bag/lite3-stereo-ir-test"
-source scripts/pc_ros_env.bash
-python3 third_party/orb3_tools/audit/audit_stereo_gateway_bag.py "$HOME/bag/lite3-stereo-ir-test"
-```
-
-直接使用 `ros2 bag record` 时，可以用 `--qos-profile-overrides-path "$HOME/ros2_ws/third_party/orb3_tools/config/stereo_bag_qos.yaml"` 接收已发布的 `/tf_static`。
+在另一个 PC 终端录制 MCAP，按 Ctrl+C 完成索引。完整命令、静态 TF 和 QoS 见 [双目采集与录包](../../../scripts/Explanation.md#stereo-bringup)。 [录包审计](../../../third_party/orb3_tools/README.md#export)
 
 输出图像为 `/lite3/camera/infra{1,2}/image_rect_raw`，接收端只有在两张图都通过重组和解码后才会发布，并保留相同的源时间戳。图像使用灰度 JPEG Q90 传输，外置 IMU 输出为 `/lite3/imu/data`。验收同时检查 PC ROS 交付间隔和录包内的源时间间隔，并复核两路 CameraInfo、静态 TF、遥测和诊断是否有实际记录。
 

@@ -1,0 +1,98 @@
+# Lite3 stereo registration, odometry and mapping settings.
+# The stereo graph keeps 6DoF so IMU gravity constraints can adjust roll/pitch.
+
+/rtabmap/rtabmap:
+  ros__parameters:
+    # Visual registration and loop-closure features.
+    Vis/FeatureType: "8"
+    Vis/CorType: "0"
+    Vis/CorNNType: "1"
+    Vis/CorNNDR: "0.8"
+    Vis/EstimationType: "1"
+    Vis/PnPReprojError: "3.0"
+    Vis/Iterations: "300"
+    Vis/MinInliers: "20"
+    Vis/MinInliersDistribution: "0.0"
+    Vis/MinDepth: "0.2"
+    Vis/MaxDepth: "8.0"
+    Kp/DetectorStrategy: "8"
+    Kp/MaxFeatures: "1000"
+    Kp/GridRows: "2"
+    Kp/GridCols: "2"
+    Vis/GridRows: "2"
+    Vis/GridCols: "2"
+
+    # The RGBD namespace also controls the stereo pose graph.
+    RGBD/NeighborLinkRefining: "true"
+    RGBD/ProximityBySpace: "true"
+    RGBD/ProximityPathMaxNeighbors: "0"
+    RGBD/ForceOdom3DoF: "false"
+    RGBD/LinearUpdate: "0.10"
+    RGBD/AngularUpdate: "0.10"
+    RGBD/OptimizeMaxError: "3.0"
+    Mem/IncrementalMemory: "true"
+    Mem/InitWMWithAllNodes: "false"
+    Mem/UseOdomFeatures: "true"
+    RGBD/OptimizeFromGraphEnd: "false"
+    Optimizer/Strategy: "2"
+    Optimizer/GravitySigma: "0.3"
+    Optimizer/Robust: "true"
+
+    # Occupancy grid from stereo depth.
+    Grid/Sensor: "1"
+    Grid/CellSize: "0.05"
+    Grid/RangeMin: "0.25"
+    Grid/RangeMax: "4.0"
+    Grid/DepthDecimation: "4"
+    Grid/PreVoxelFiltering: "true"
+    Grid/NormalsSegmentation: "true"
+    Grid/MaxGroundAngle: "45"
+    Grid/MinClusterSize: "10"
+    Grid/NoiseFilteringRadius: "0.10"
+    Grid/NoiseFilteringMinNeighbors: "5"
+    Reg/Strategy: "0"
+    Reg/Force3DoF: "false"
+
+/rtabmap/stereo_odometry:
+  ros__parameters:
+    # Frame-to-map visual odometry and recovery.
+    Odom/Strategy: "0"
+    Odom/ResetCountdown: "5"
+    Odom/GuessMotion: "true"
+    Odom/GuessSmoothingDelay: "0.0"
+    Odom/FillInfoData: "true"
+    Odom/ImageDecimation: "1"
+    Odom/KeyFrameThr: "0.3"
+    Odom/VisKeyFrameThr: "150"
+    Odom/Holonomic: "true"
+    Odom/AlignWithGround: "false"
+
+    # Feature matching and the EKF prediction search window.
+    Reg/Strategy: "0"
+    Reg/Force3DoF: "false"
+    Vis/FeatureType: "8"
+    Vis/CorType: "0"
+    Vis/CorNNType: "1"
+    Vis/CorNNDR: "0.8"
+    Vis/CorGuessWinSize: "40"
+    Vis/EstimationType: "1"
+    Vis/PnPReprojError: "3.0"
+    Vis/Iterations: "300"
+    Vis/MinInliers: "20"
+    Vis/MinInliersDistribution: "0.0"
+    Vis/MinDepth: "0.2"
+    Vis/MaxDepth: "8.0"
+    Vis/DepthAsMask: "true"
+    Vis/GridRows: "2"
+    Vis/GridCols: "2"
+    Kp/DetectorStrategy: "8"
+    Kp/MaxFeatures: "1000"
+    Kp/GridRows: "2"
+    Kp/GridCols: "2"
+
+    # Local bundle adjustment with IMU gravity.
+    OdomF2M/MaxSize: "2000"
+    OdomF2M/BundleAdjustment: "1"
+    OdomF2M/BundleAdjustmentMaxFrames: "10"
+    OdomF2M/ValidDepthRatio: "0.75"
+    Optimizer/GravitySigma: "0.3"

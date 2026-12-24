@@ -1,6 +1,14 @@
-# Lite3 PC 网关验收记录
+# Lite3 PC 网关历史验收记录
 
-日期：2026-10-13
+2026-10-13 的首次有线接入验收。当前双目惯性建图基线和后续验收见 [项目进度](project_status.md)。
+
+## 内容索引
+
+- [目标环境](#目标环境)
+- [PC 侧入口](#pc-侧入口)
+- [当时结果](#当时结果)
+- [2026-10-13 实机冒烟](#2026-10-13-实机冒烟)
+- [当时保留事项](#当时保留事项)
 
 ## 目标环境
 
@@ -22,7 +30,7 @@
 专用环境会清除继承的 `ROS_DISCOVERY_SERVER`、`CYCLONEDDS_URI`、`ROS_LOCALHOST_ONLY` 和
 `RMW_IMPLEMENTATION`，然后加载 Jazzy、本工作区和 domain 74。它不修改全局 shell 配置。
 
-## 当前结果
+## 当时结果
 
 - [x] Jazzy Release 编译通过
 - [x] `protocol_test` 通过
@@ -53,7 +61,6 @@
 集成测试使用模拟传感器，不代表狗端真实链路或相机已经验收。真实验证完成后，应在此补充
 样本数量、频率、`/lite3/gateway/status` 诊断计数和相机是否运行。
 
-## 保留事项
+## 当时保留事项
 
-当前使用 `timestamp_policy: receive`；输出时间是 PC 接收时间，不是已完成时钟同步的测量时间。
-本包不发布 TF，不提供 RGB、点云、原始激光或运动控制，也不代表 Nav2/SLAM 已就绪。
+当时使用 `timestamp_policy: receive`，输出时间取 PC 接收时刻。该阶段仅验证底盘数据接收，RGB、TF 和后续控制尚未接入。当前网关的运行配置见 [网关包说明](../src/lite3_sensor_gateway/README.md)。

@@ -1,11 +1,11 @@
 {
   "collection": "ms_ros2_ws_62f6f27e",
   "failed_files": [],
-  "indexed_chunks": 9,
-  "indexed_files": 3,
-  "last_completed_at": "2026-12-07T12:13:58.678997Z",
-  "last_started_at": "2026-12-07T12:13:54.768631Z",
-  "last_success_at": "2026-12-07T12:13:58.678997Z",
+  "indexed_chunks": 0,
+  "indexed_files": 5,
+  "last_completed_at": "2026-12-14T09:44:10.219781Z",
+  "last_started_at": "2026-12-14T09:44:08.895611Z",
+  "last_success_at": "2026-12-14T09:44:10.219781Z",
   "milvus_uri": "~/.memsearch/milvus.db",
   "operation": "index",
   "paths": [
@@ -13,6 +13,6 @@
   ],
   "schema_version": 1,
   "status": "ok",
-  "total_files": 3,
-  "updated_at": "2026-12-07T12:13:58.678997Z"
+  "total_files": 5,
+  "updated_at": "2026-12-14T09:44:10.219781Z"
 }
